@@ -1,0 +1,84 @@
+{
+  "schema": 3,
+  "platforms": { "zv902": "1.0.1600" },
+  "sdk": "^1.0.0",
+  "id": "snow",
+  "name": "Snow",
+  "version": "1.0.0",
+  "summary": "Falling snow over the goggles UI that drifts on windows and text, and avalanches when they close.",
+  "description": "Draws lightweight 20 fps parallax snow over the DJI Goggles 3 UI via direct scanout front-buffer patching with zero Embedded Wizard full-screen redraws, 100% joystick passthrough, and zero eMMC flash writes. Snow accumulates into smooth drifts on visible DJI panels, tg_ui popups, and text lines; closing or moving a window dislodges its snow cap into tumbling avalanche clumps.",
+  "authors": ["kalabayevaltair"],
+  "license": "AGPL-3.0-or-later",
+  "links": {
+    "source": "https://github.com/kalabayevaltair/tinkerglass-mod-snow",
+    "issues": "https://github.com/kalabayevaltair/tinkerglass-mod-snow/issues"
+  },
+  "maturity": "alpha",
+  "default": false,
+  "requires": { "core.display": "^1.0.0" },
+  "capabilities": [
+    "draws a non-interactive snow layer directly on the GUI scanout framebuffer with reverse-order pixel restore",
+    "reads visible UI bounds and popup pixels in RAM to accumulate snowdrifts"
+  ],
+  "images": [
+    "docs/goggles_v5_home.png",
+    "docs/goggles_v5_snow_page.png",
+    "docs/goggles_v5_after_close.png"
+  ],
+  "build": {
+    "preload": {
+      "src": ["snow.c", "snow_sim.c", "snow_mask.c", "snow_render.c", "snow_patch.c"],
+      "cflags": ["-Wall", "-Wextra"]
+    },
+    "bins": {
+      "snow_ctl": {
+        "src": ["snow_ctl.c"],
+        "cflags": ["-Wall", "-Wextra"]
+      }
+    }
+  },
+  "menu": [
+    {
+      "label": "Shake / Clear snow",
+      "page_label": "Shake / Clear snow",
+      "subtitle": "Drop all accumulated drifts",
+      "run": "snow_ctl",
+      "args": ["shake"],
+      "priority": 100,
+      "kind": "action"
+    }
+  ],
+  "config": {
+    "enabled": {
+      "type": "bool",
+      "label": "Snow",
+      "default": true,
+      "live": true,
+      "help": "Show falling snow over the goggles interface."
+    },
+    "density": {
+      "type": "enum",
+      "label": "Density",
+      "default": "Normal",
+      "options": ["Light", "Normal", "Blizzard"],
+      "live": true,
+      "help": "Number of falling snowflakes."
+    },
+    "wind": {
+      "type": "enum",
+      "label": "Wind",
+      "default": "Breeze",
+      "options": ["Calm", "Breeze", "Gusts"],
+      "live": true,
+      "help": "Horizontal drift and wind gusts."
+    },
+    "accumulation": {
+      "type": "enum",
+      "label": "Accumulation",
+      "default": "High",
+      "options": ["Off", "Low", "High"],
+      "live": true,
+      "help": "Maximum height of snowdrifts on windows and text."
+    }
+  }
+}
