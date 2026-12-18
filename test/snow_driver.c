@@ -925,6 +925,186 @@ static void test_menu_scroll_shift_and_rapid_shake(void) {
            row0_shifted, sim.shed_events);
 }
 
+static void test_v120_melt_themes_sparks_flight_and_persistent_patch(void) {
+    /* 1. Verify Confetti palette is strictly premultiplied (r, g, b <= a). */
+    for (int i = 0; i < SNOW_CONFETTI_COLORS; i++) {
+        uint32_t c = SNOW_CONFETTI_PAL[i];
+        uint32_t a = c >> 24;
+        uint32_t r = (c >> 16) & 255u;
+        uint32_t g = (c >> 8) & 255u;
+        uint32_t b = c & 255u;
+        assert(r <= a && g <= a && b <= a);
+    }
+
+    /* 2. Hide-in-flight truth table. */
+    assert(snow_should_hide_in_flight(0, 0, 0) == 0);
+    assert(snow_should_hide_in_flight(0, 1, 0) == 0);
+    assert(snow_should_hide_in_flight(1, 1, 0) == 0); /* idle wallpaper -> visible */
+    assert(snow_should_hide_in_flight(1, 0, 0) == 1); /* live FPV video, no menu -> hidden */
+    assert(snow_should_hide_in_flight(1, 0, 1) == 0); /* live FPV video, menu open -> visible */
+
+    /* 3. Slow organic drift melting + persistent two-layer patch restore. */
+    const int W = 1920, H = 1080;
+    uint32_t *fb_orig = malloc((size_t)W * (size_t)H * sizeof(uint32_t));
+    uint32_t *fb_live = malloc((size_t)W * (size_t)H * sizeof(uint32_t));
+    snow_patch_state *ps = calloc(1, sizeof *ps);
+    assert(fb_orig && fb_live && ps);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        uint32_t g = (uint32_t)((i * 73u) & 0x3Fu) + 20u;
+        fb_orig[i] = 0xFF000000u | (g << 16) | (g << 8) | g;
+    }
+    memcpy(fb_live, fb_orig, (size_t)W * (size_t)H * sizeof(uint32_t));
+
+    snow_sim sim;
+    snow_cfg cfg = {
+        .enabled = 1, .density = SNOW_DENSITY_LIGHT, .wind = SNOW_WIND_CALM,
+        .accumulation = SNOW_ACCUM_HIGH, .theme = SNOW_THEME_SNOW,
+        .head_tracking = 0, .hide_in_flight = 0
+    };
+    snow_sim_init(&sim, &cfg, 0x12012012u);
+    snow_shelf_rect sh = { .x0 = 200, .x1 = 440, .y = 300, .kind = SNOW_SHELF_WINDOW };
+    snow_sim_set_shelves(&sim, &sh, 1);
+
+    /* Seed uniform drift & park all ambient flakes below shelf so we isolate pure melting. */
+    for (int x = 210; x < 430; x++) sim.shelves[0].h[x] = 24;
+    sim.shelves[0].max_h_q = 24;
+    sim.drift_epoch++;
+    for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
+        if (sim.flakes[i].kind == SNOW_FLAKE_AMBIENT) sim.flakes[i].y = 420 * SNOW_FP_ONE;
+    }
+    snow_stats st_m0;
+    snow_sim_stats(&sim, &st_m0);
+    assert(st_m0.total_drift_q == 220u * 24u);
+
+    snow_patch_init(ps);
+    uint32_t p0 = snow_patch_stamp(ps, &sim, fb_live, W, H, W);
+    assert(p0 > 2000 && ps->drift_count > 2000);
+
+    /* Step across 4 melt intervals (72 ticks): drift must gently settle, NOT reset abruptly. */
+    for (int t = 0; t < 72; t++) {
+        snow_sim_step(&sim);
+        for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
+            if (sim.flakes[i].kind == SNOW_FLAKE_AMBIENT && sim.flakes[i].y < 320 * SNOW_FP_ONE) {
+                sim.flakes[i].y = 420 * SNOW_FP_ONE;
+            }
+        }
+        snow_patch_stamp(ps, &sim, fb_live, W, H, W);
+    }
+    snow_stats st_m1;
+    snow_sim_stats(&sim, &st_m1);
+    assert(st_m1.total_drift_q < st_m0.total_drift_q);
+    assert(st_m1.total_drift_q > (st_m0.total_drift_q * 3u) / 4u);
+
+    /* Full restore after incremental drift melts + swaps MUST match fb_orig bit-for-bit! */
+    snow_patch_restore(ps);
+    assert(ps->drift_count == 0 && ps->dyn_count == 0);
+    assert(memcmp(fb_live, fb_orig, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+
+    /* 4. Xmas sprite micro-bounce on shelf landing. */
+    cfg.theme = SNOW_THEME_XMAS;
+    snow_sim_set_config(&sim, &cfg);
+    sim.flakes[0].kind = SNOW_FLAKE_AMBIENT;
+    sim.flakes[0].layer = 2;
+    sim.flakes[0].sprite = SNOW_SPRITE_BAUBLE;
+    sim.flakes[0].x = 320 * SNOW_FP_ONE;
+    sim.flakes[0].y = 285 * SNOW_FP_ONE;
+    sim.flakes[0].vy = 420;
+    int saw_sprite_bounce = 0;
+    for (int t = 0; t < 30; t++) {
+        snow_sim_step(&sim);
+        for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
+            if (sim.flakes[i].kind == SNOW_FLAKE_SPARK && sim.flakes[i].sprite == SNOW_SPRITE_BAUBLE) {
+                saw_sprite_bounce = 1;
+            }
+        }
+        if (saw_sprite_bounce) break;
+    }
+    /* Retry with fresh RNG if depth roll passed through. */
+    if (!saw_sprite_bounce) {
+        for (int tries = 0; tries < 10 && !saw_sprite_bounce; tries++) {
+            sim.flakes[0].kind = SNOW_FLAKE_AMBIENT;
+            sim.flakes[0].layer = 2;
+            sim.flakes[0].sprite = SNOW_SPRITE_BAUBLE;
+            sim.flakes[0].x = 320 * SNOW_FP_ONE;
+            sim.flakes[0].y = (sim.shelves[0].y - (sim.shelves[0].h[320] >> SNOW_H_SHIFT) - 1) * SNOW_FP_ONE;
+            sim.flakes[0].vy = 450;
+            snow_sim_step(&sim);
+            for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
+                if (sim.flakes[i].kind == SNOW_FLAKE_SPARK && sim.flakes[i].sprite == SNOW_SPRITE_BAUBLE) {
+                    saw_sprite_bounce = 1;
+                }
+            }
+        }
+    }
+    assert(saw_sprite_bounce == 1);
+
+    /* 5. Theme: Rain — clears snowdrifts, fast drops, ledge splashes, bit-for-bit restore. */
+    cfg.density = SNOW_DENSITY_BLIZZARD;
+    cfg.theme = SNOW_THEME_RAIN;
+    snow_sim_set_config(&sim, &cfg);
+    snow_stats st_r0;
+    snow_sim_stats(&sim, &st_r0);
+    assert(st_r0.total_drift_q == 0);
+
+    int saw_rain_splash = 0;
+    for (int t = 0; t < 40; t++) {
+        snow_sim_step(&sim);
+        snow_patch_stamp(ps, &sim, fb_live, W, H, W);
+        snow_stats sr;
+        snow_sim_stats(&sim, &sr);
+        assert(sr.total_drift_q == 0);
+        if (sr.active_sparks > 0) saw_rain_splash = 1;
+    }
+    assert(saw_rain_splash == 1);
+    assert(ps->drift_count == 0);
+    assert(memcmp(fb_live, fb_orig, (size_t)W * (size_t)H * sizeof(uint32_t)) != 0);
+    snow_patch_restore(ps);
+    assert(memcmp(fb_live, fb_orig, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+
+    /* 6. Theme: Confetti — vibrant colored pieces, shake burst, bit-for-bit restore + zero ghosts. */
+    cfg.theme = SNOW_THEME_CONFETTI;
+    snow_sim_set_config(&sim, &cfg);
+    snow_sim_shake(&sim);
+    snow_stats st_c;
+    snow_sim_stats(&sim, &st_c);
+    assert(st_c.active_sparks >= 20);
+
+    snow_sim_step(&sim);
+    snow_patch_stamp(ps, &sim, fb_live, W, H, W);
+    int confetti_colored = 0;
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) {
+        uint32_t p = fb_live[i];
+        int r = (int)((p >> 16) & 255u);
+        int g = (int)((p >> 8) & 255u);
+        int b = (int)(p & 255u);
+        int d1 = r - b; if (d1 < 0) d1 = -d1;
+        int d2 = g - b; if (d2 < 0) d2 = -d2;
+        if (d1 > 50 || d2 > 50) confetti_colored++;
+    }
+    assert(confetti_colored > 300);
+    snow_patch_restore(ps);
+    assert(memcmp(fb_live, fb_orig, (size_t)W * (size_t)H * sizeof(uint32_t)) == 0);
+
+    /* Verify sparse dirty renderer clears Rain & Confetti with zero ghosts. */
+    uint32_t *ovl = calloc((size_t)W * (size_t)H, sizeof(uint32_t));
+    assert(ovl != NULL);
+    snow_render_state rst;
+    snow_render_init(&rst);
+    snow_rect dirty;
+    snow_render_update_bgra(&rst, &sim, (uint8_t *)ovl, W, H, W * 4, 2, &dirty);
+    cfg.enabled = 0;
+    snow_sim_set_config(&sim, &cfg);
+    snow_render_update_bgra(&rst, &sim, (uint8_t *)ovl, W, H, W * 4, 2, &dirty);
+    for (size_t i = 0; i < (size_t)W * (size_t)H; i++) assert(ovl[i] == 0u);
+    free(ovl);
+
+    free(ps);
+    free(fb_live);
+    free(fb_orig);
+    printf("PASS v120_melt_themes_sparks_flight_and_persistent_patch (melt %u->%u confetti_px=%d)\n",
+           st_m0.total_drift_q, st_m1.total_drift_q, confetti_colored);
+}
+
 int main(void) {
     test_falling_and_parallax();
     test_accumulation_smoothness_and_caps();
@@ -935,5 +1115,6 @@ int main(void) {
     test_xmas_sprites_and_patch_restore();
     test_imu_head_tracking_and_shake_cooldown();
     test_menu_scroll_shift_and_rapid_shake();
+    test_v120_melt_themes_sparks_flight_and_persistent_patch();
     return 0;
 }

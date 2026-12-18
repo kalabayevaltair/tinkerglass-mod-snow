@@ -129,10 +129,79 @@ static void draw_sprite_px(uint8_t *dst_bgra, int dst_w, int dst_h, int pitch_by
     }
 }
 
+static void set_box_clamped(snow_span *box_out, int x0, int y0, int x1, int y1, int dst_w, int dst_h) {
+    if (!box_out) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > dst_w) x1 = dst_w;
+    if (y1 > dst_h) y1 = dst_h;
+    if (x0 < x1 && y0 < y1) {
+        box_out->x0 = (int16_t)x0;
+        box_out->y0 = (int16_t)y0;
+        box_out->x1 = (int16_t)x1;
+        box_out->y1 = (int16_t)y1;
+    } else {
+        box_out->x0 = box_out->y0 = box_out->x1 = box_out->y1 = 0;
+    }
+}
+
 static void draw_flake_px(uint8_t *dst_bgra, int dst_w, int dst_h, int pitch_bytes,
-                          int cx, int cy, uint8_t kind, uint8_t layer, uint8_t sprite,
+                          int cx, int cy, const snow_flake *f, uint8_t theme,
                           int scale, snow_span *box_out) {
-    if (sprite >= 1u && sprite <= SNOW_SPRITE_COUNT) {
+    uint8_t kind = f->kind;
+    uint8_t layer = f->layer;
+    uint8_t sprite = f->sprite;
+
+    if (kind == SNOW_FLAKE_SPARK) {
+        if (theme == SNOW_THEME_XMAS && sprite >= 1u && sprite <= SNOW_SPRITE_COUNT) {
+            draw_sprite_px(dst_bgra, dst_w, dst_h, pitch_bytes, cx, cy, sprite, scale, box_out);
+            return;
+        }
+        uint32_t c = (theme == SNOW_THEME_CONFETTI && sprite >= 1u)
+            ? SNOW_CONFETTI_PAL[(sprite - 1u) % SNOW_CONFETTI_COLORS]
+            : (theme == SNOW_THEME_RAIN ? SNOW_PREMUL(195, 198, 236, 255) : SNOW_PREMUL(190, 240, 248, 255));
+        int sz = scale > 1 ? 2 : 1;
+        for (int dy = 0; dy < sz; dy++)
+            for (int dx = 0; dx < sz; dx++)
+                put_px(dst_bgra, dst_w, dst_h, pitch_bytes, cx + dx, cy + dy, c);
+        set_box_clamped(box_out, cx, cy, cx + sz, cy + sz, dst_w, dst_h);
+        return;
+    }
+
+    if (theme == SNOW_THEME_RAIN && kind == SNOW_FLAKE_AMBIENT) {
+        int len = (layer == 0 ? 4 : (layer == 1 ? 6 : 8)) * (scale > 1 ? 2 : 1);
+        int vy = f->vy > 128 ? (int)f->vy : 128;
+        int slant = ((int)f->vx * len) / vy;
+        if (slant > 14) slant = 14;
+        if (slant < -14) slant = -14;
+        uint32_t col = SNOW_PREMUL(195, 205, 238, 255);
+        int min_x = cx, max_x = cx, min_y = cy, max_y = cy;
+        for (int k = 0; k < len; k++) {
+            int px = cx - (slant * k) / len;
+            int py = cy - k;
+            put_px(dst_bgra, dst_w, dst_h, pitch_bytes, px, py, col);
+            if (px < min_x) min_x = px;
+            if (px > max_x) max_x = px;
+            if (py < min_y) min_y = py;
+            if (py > max_y) max_y = py;
+        }
+        set_box_clamped(box_out, min_x, min_y, max_x + 1, max_y + 1, dst_w, dst_h);
+        return;
+    }
+
+    if (theme == SNOW_THEME_CONFETTI && kind == SNOW_FLAKE_AMBIENT) {
+        uint32_t col = SNOW_CONFETTI_PAL[(sprite > 0u ? (sprite - 1u) : 0u) % SNOW_CONFETTI_COLORS];
+        int rw = ((layer + 2) * (scale > 1 ? 2 : 1));
+        int rh = ((layer + 1) * (scale > 1 ? 1 : 1)) + 1;
+        int x0 = cx - rw / 2, y0 = cy - rh / 2;
+        for (int dy = 0; dy < rh; dy++)
+            for (int dx = 0; dx < rw; dx++)
+                put_px(dst_bgra, dst_w, dst_h, pitch_bytes, x0 + dx, y0 + dy, col);
+        set_box_clamped(box_out, x0, y0, x0 + rw, y0 + rh, dst_w, dst_h);
+        return;
+    }
+
+    if (theme == SNOW_THEME_XMAS && sprite >= 1u && sprite <= SNOW_SPRITE_COUNT) {
         draw_sprite_px(dst_bgra, dst_w, dst_h, pitch_bytes, cx, cy, sprite, scale, box_out);
         return;
     }
@@ -318,10 +387,10 @@ int snow_render_update_bgra(snow_render_state *st, const snow_sim *sim,
             if (f->kind == SNOW_FLAKE_INACTIVE || f->layer != pass) continue;
             int cx = fp_to_px_dim(f->x, dst_w, SNOW_GRID_W);
             int cy = fp_to_px_dim(f->y, dst_h, SNOW_GRID_H);
-            if (cx < -16 || cy < -16 || cx >= dst_w + 16 || cy >= dst_h + 16) continue;
+            if (cx < -20 || cy < -20 || cx >= dst_w + 20 || cy >= dst_h + 20) continue;
             snow_span box = { 0, 0, 0, 0 };
             draw_flake_px(dst_bgra, dst_w, dst_h, pitch_bytes, cx, cy,
-                          f->kind, f->layer, f->sprite, eff_scale, &box);
+                          f, sim->cfg.theme, eff_scale, &box);
             if (box.x1 > box.x0 && box.y1 > box.y0 && st->n_flakes < SNOW_MAX_FLAKES) {
                 st->prev_flakes[st->n_flakes++] = box;
                 dirty_add(&dirty, box.x0, box.y0, box.x1, box.y1, dst_w, dst_h);
@@ -401,9 +470,9 @@ void snow_render_composite_argb(const snow_sim *sim, uint32_t *canvas,
             if (f->kind == SNOW_FLAKE_INACTIVE || f->layer != pass) continue;
             int cx = fp_to_px_dim(f->x, w, SNOW_GRID_W);
             int cy = fp_to_px_dim(f->y, h, SNOW_GRID_H);
-            if (cx < -16 || cy < -16 || cx >= w + 16 || cy >= h + 16) continue;
+            if (cx < -20 || cy < -20 || cx >= w + 20 || cy >= h + 20) continue;
             draw_flake_px(dst, w, h, pitch_bytes, cx, cy,
-                          f->kind, f->layer, f->sprite, eff_scale, NULL);
+                          f, sim->cfg.theme, eff_scale, NULL);
         }
     }
 }

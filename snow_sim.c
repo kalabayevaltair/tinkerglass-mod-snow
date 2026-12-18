@@ -28,6 +28,9 @@
 #define SNOW_SCROLL_REVERSAL_TICKS    22u  /* ~0.73 s at 30 fps */
 #define SNOW_SCROLL_SHAKE_ENERGY      120
 #define SNOW_SCROLL_COOLDOWN_TICKS    45u  /* 1.5 s cooldown between scroll shakes */
+#define SNOW_MELT_INTERVAL_TICKS      18u  /* ~0.6 s at 30 fps */
+#define SNOW_MELT_COL_STRIDE          12u  /* ~7.2 s per quarter-cell (~14 s per px) */
+#define SNOW_MAX_SPARKS               80   /* cap landing dust / splash / bounce sparks */
 
 /* Quarter-wave sine table: round(256 * sin(i * pi / 128)) for i = 0..64. */
 static const int16_t g_sin_q[65] = {
@@ -96,6 +99,53 @@ static uint8_t col_cap_q(const snow_shelf *s, int x, uint8_t base_max) {
     return cap;
 }
 
+int snow_theme_accumulates(uint8_t theme) {
+    return theme == SNOW_THEME_SNOW || theme == SNOW_THEME_XMAS;
+}
+
+int snow_should_hide_in_flight(uint8_t hide_in_flight, int bg_visible, int menu_open) {
+    return hide_in_flight && !bg_visible && !menu_open;
+}
+
+static void configure_ambient_for_theme(snow_sim *sim, snow_flake *f, uint32_t r) {
+    uint8_t layer = f->layer;
+    uint8_t theme = sim->cfg.theme;
+
+    if (theme == SNOW_THEME_RAIN) {
+        if (layer == 0) f->vy = (int16_t)rng_range(sim, 460, 660);
+        else if (layer == 1) f->vy = (int16_t)rng_range(sim, 680, 940);
+        else f->vy = (int16_t)rng_range(sim, 940, 1280);
+        f->phase_step = 0;
+        f->mass_q = 0;
+        f->sprite = SNOW_SPRITE_NONE;
+    } else if (theme == SNOW_THEME_CONFETTI) {
+        if (layer == 0) f->vy = (int16_t)rng_range(sim, 170, 260);
+        else if (layer == 1) f->vy = (int16_t)rng_range(sim, 250, 380);
+        else f->vy = (int16_t)rng_range(sim, 340, 490);
+        f->phase_step = (uint8_t)rng_range(sim, 4, 9);
+        f->mass_q = 0;
+        f->sprite = (uint8_t)(1u + ((r >> 16) % SNOW_CONFETTI_COLORS));
+    } else {
+        /* Snow / Xmas: velocities tuned for silky-smooth motion at 30 fps. */
+        if (layer == 0) {
+            f->vy = (int16_t)rng_range(sim, 140, 230);   /* 0.55 .. 0.90 cells/tick */
+            f->mass_q = 14;
+        } else if (layer == 1) {
+            f->vy = (int16_t)rng_range(sim, 230, 365);   /* 0.90 .. 1.43 cells/tick */
+            f->mass_q = 22;
+        } else {
+            f->vy = (int16_t)rng_range(sim, 350, 520);   /* 1.37 .. 2.03 cells/tick */
+            f->mass_q = 32;
+        }
+        f->phase_step = (uint8_t)rng_range(sim, 1, 3);
+        if (theme == SNOW_THEME_XMAS && layer >= 1u && ((r >> 16) % 100u) < 20u) {
+            f->sprite = (uint8_t)(1u + ((r >> 24) % SNOW_SPRITE_COUNT));
+        } else {
+            f->sprite = SNOW_SPRITE_NONE;
+        }
+    }
+}
+
 static void spawn_ambient(snow_sim *sim, snow_flake *f, int anywhere_y) {
     uint32_t r = rng_next(sim);
     /* Layer distribution: 35% far (0), 40% mid (1), 25% near (2). */
@@ -106,35 +156,79 @@ static void spawn_ambient(snow_sim *sim, snow_flake *f, int anywhere_y) {
     int32_t gy = anywhere_y ? rng_range(sim, 0, SNOW_GRID_H - 1)
                             : rng_range(sim, -20, -1);
 
-    int16_t vy;
-    uint8_t mass_q;
-    /* Velocities tuned for silky-smooth motion at 30 fps. */
-    if (layer == 0) {
-        vy = (int16_t)rng_range(sim, 140, 230);   /* 0.55 .. 0.90 cells/tick */
-        mass_q = 14;
-    } else if (layer == 1) {
-        vy = (int16_t)rng_range(sim, 230, 365);   /* 0.90 .. 1.43 cells/tick */
-        mass_q = 22;
-    } else {
-        vy = (int16_t)rng_range(sim, 350, 520);   /* 1.37 .. 2.03 cells/tick */
-        mass_q = 32;
-    }
-
     f->x = gx * SNOW_FP_ONE;
     f->y = gy * SNOW_FP_ONE;
     f->vx = 0;
-    f->vy = vy;
     f->origin_y = -100;
     f->kind = SNOW_FLAKE_AMBIENT;
     f->layer = layer;
     f->phase = (uint8_t)(r >> 8);
-    f->phase_step = (uint8_t)rng_range(sim, 1, 3);
-    f->mass_q = mass_q;
     f->age = 0;
-    if (sim->cfg.theme == SNOW_THEME_XMAS && layer >= 1u && ((r >> 16) % 100u) < 20u) {
-        f->sprite = (uint8_t)(1u + ((r >> 24) % SNOW_SPRITE_COUNT));
+    configure_ambient_for_theme(sim, f, r);
+}
+
+static int alloc_spark_slot(snow_sim *sim) {
+    int sparks = 0;
+    int first_free = -1;
+    for (int i = SNOW_AMBIENT_CAP; i < SNOW_MAX_FLAKES; i++) {
+        uint8_t k = sim->flakes[i].kind;
+        if (k == SNOW_FLAKE_SPARK) {
+            if (++sparks >= SNOW_MAX_SPARKS) return -1;
+        } else if (k == SNOW_FLAKE_INACTIVE && first_free < 0) {
+            first_free = i;
+        }
+    }
+    return first_free;
+}
+
+static void spawn_spark(snow_sim *sim, int32_t gx, int32_t gy, int16_t vx, int16_t vy,
+                        uint8_t layer, uint8_t sprite, uint8_t ttl) {
+    int slot = alloc_spark_slot(sim);
+    if (slot < 0) return;
+    snow_flake *s = &sim->flakes[slot];
+    s->x = gx * SNOW_FP_ONE + rng_range(sim, -64, 64);
+    s->y = gy * SNOW_FP_ONE;
+    s->vx = vx;
+    s->vy = vy;
+    s->origin_y = (int16_t)gy;
+    s->kind = SNOW_FLAKE_SPARK;
+    s->layer = layer;
+    s->phase = (uint8_t)rng_next(sim);
+    s->phase_step = 7;
+    s->mass_q = ttl; /* stores spark lifetime in ticks */
+    s->age = 0;
+    s->sprite = sprite;
+}
+
+static void spawn_landing_fx(snow_sim *sim, const snow_flake *f, int32_t gx, int32_t surf_y) {
+    uint8_t theme = sim->cfg.theme;
+    if (theme == SNOW_THEME_RAIN) {
+        /* Two crisp water splash droplets popping off the ledge. */
+        int16_t vx1 = (int16_t)(-rng_range(sim, 160, 340) + sim->wind_fp / 3);
+        int16_t vx2 = (int16_t)(rng_range(sim, 160, 340) + sim->wind_fp / 3);
+        int16_t vy1 = (int16_t)-rng_range(sim, 220, 400);
+        int16_t vy2 = (int16_t)-rng_range(sim, 190, 360);
+        spawn_spark(sim, gx, surf_y - 1, vx1, vy1, f->layer, 0, (uint8_t)rng_range(sim, 7, 11));
+        spawn_spark(sim, gx, surf_y - 1, vx2, vy2, f->layer, 0, (uint8_t)rng_range(sim, 7, 11));
+    } else if (theme == SNOW_THEME_CONFETTI) {
+        /* Soft micro-bounce keeping the confetti piece's vibrant color. */
+        int16_t vx = (int16_t)(rng_range(sim, -240, 240) + (sim->wind_fp + sim->imu_wind_fp) / 2);
+        int16_t vy = (int16_t)-rng_range(sim, 170, 280);
+        spawn_spark(sim, gx, surf_y - 1, vx, vy, f->layer, f->sprite, (uint8_t)rng_range(sim, 10, 14));
+    } else if (theme == SNOW_THEME_XMAS && f->sprite >= 1u && f->sprite <= SNOW_SPRITE_COUNT) {
+        /* Playful short micro-bounce for festive Xmas sprites! */
+        int16_t vx = (int16_t)(rng_range(sim, -260, 260) + sim->wind_fp / 2);
+        int16_t vy = (int16_t)-rng_range(sim, 250, 370);
+        spawn_spark(sim, gx, surf_y - 2, vx, vy, 2u, f->sprite, (uint8_t)rng_range(sim, 12, 16));
     } else {
-        f->sprite = SNOW_SPRITE_NONE;
+        /* Subtle 1-2 powdery snow-dust sparks on landing. */
+        int n = (rng_next(sim) & 1u) ? 2 : 1;
+        for (int k = 0; k < n; k++) {
+            int16_t dir = (k == 0) ? -1 : 1;
+            int16_t vx = (int16_t)(dir * rng_range(sim, 110, 250) + sim->wind_fp / 3);
+            int16_t vy = (int16_t)-rng_range(sim, 160, 290);
+            spawn_spark(sim, gx, surf_y - 1, vx, vy, 1u, 0, (uint8_t)rng_range(sim, 7, 11));
+        }
     }
 }
 
@@ -283,6 +377,7 @@ static void deposit_mass(snow_sim *sim, snow_shelf *s, int gx, uint8_t mass_q) {
         }
     }
     s->dirty = 1;
+    sim->drift_epoch++;
 }
 
 /* Natural angle-of-repose relaxation so steep snow columns slump smoothly. */
@@ -332,7 +427,29 @@ static void relax_shelf(snow_sim *sim, snow_shelf *s) {
         if (s->h[x] > new_max) new_max = s->h[x];
     }
     s->max_h_q = new_max;
-    if (changed) s->dirty = 1;
+    if (changed) {
+        s->dirty = 1;
+        sim->drift_epoch++;
+    }
+}
+
+/* Slow, organic drift settling / melting on static shelves (no abrupt resets). */
+static void melt_shelf(snow_sim *sim, snow_shelf *s) {
+    if (!s->active || s->max_h_q == 0) return;
+    uint32_t phase = (sim->tick / SNOW_MELT_INTERVAL_TICKS) % SNOW_MELT_COL_STRIDE;
+    int changed = 0;
+    for (int x = s->x0; x < s->x1; x++) {
+        if (((uint32_t)x + phase) % SNOW_MELT_COL_STRIDE != 0u) continue;
+        if (s->h[x] > 0u) {
+            s->h[x]--;
+            changed = 1;
+        }
+    }
+    if (changed) {
+        refresh_shelf_max(s);
+        s->dirty = 1;
+        sim->drift_epoch++;
+    }
 }
 
 static int16_t compute_wind_fp(uint8_t wind_mode, uint32_t tick) {
@@ -353,6 +470,7 @@ static int16_t compute_wind_fp(uint8_t wind_mode, uint32_t tick) {
 void snow_sim_init(snow_sim *sim, const snow_cfg *cfg, uint32_t seed) {
     memset(sim, 0, sizeof *sim);
     sim->rng = seed ? seed : 0x534E4F57u;
+    sim->drift_epoch = 1u;
     sim->imu_wind_fp = 0;
     sim->imu_pitch_fp = SNOW_FP_ONE;
     if (cfg) {
@@ -364,6 +482,7 @@ void snow_sim_init(snow_sim *sim, const snow_cfg *cfg, uint32_t seed) {
         sim->cfg.accumulation = SNOW_ACCUM_HIGH;
         sim->cfg.theme = SNOW_THEME_SNOW;
         sim->cfg.head_tracking = 0;
+        sim->cfg.hide_in_flight = 0;
     }
 
     int target = ambient_target(sim->cfg.density);
@@ -394,22 +513,29 @@ void snow_sim_set_config(snow_sim *sim, const snow_cfg *cfg) {
     }
 
     if (cfg->theme != old_theme) {
-        if (cfg->theme == SNOW_THEME_XMAS) {
-            for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
-                snow_flake *f = &sim->flakes[i];
-                if (f->kind == SNOW_FLAKE_AMBIENT && f->layer >= 1u) {
-                    uint32_t r = rng_next(sim);
-                    f->sprite = ((r & 0xFFFFu) % 100u) < 20u
-                        ? (uint8_t)(1u + ((r >> 16) % SNOW_SPRITE_COUNT))
-                        : SNOW_SPRITE_NONE;
-                } else {
-                    f->sprite = SNOW_SPRITE_NONE;
-                }
+        /* Clear transient sparks on theme switch and update all active flakes live. */
+        for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
+            snow_flake *f = &sim->flakes[i];
+            if (f->kind == SNOW_FLAKE_SPARK) {
+                f->kind = SNOW_FLAKE_INACTIVE;
+            } else if (f->kind == SNOW_FLAKE_AMBIENT) {
+                configure_ambient_for_theme(sim, f, rng_next(sim));
+            } else if (f->kind == SNOW_FLAKE_SHED) {
+                f->sprite = SNOW_SPRITE_NONE;
             }
-        } else {
-            for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
-                sim->flakes[i].sprite = SNOW_SPRITE_NONE;
+        }
+        /* Non-accumulating themes (Rain / Confetti) clear white snowdrifts cleanly. */
+        if (!snow_theme_accumulates(cfg->theme)) {
+            int had_drift = 0;
+            for (int i = 0; i < SNOW_MAX_SHELVES; i++) {
+                snow_shelf *s = &sim->shelves[i];
+                if (!s->active || s->max_h_q == 0) continue;
+                memset(&s->h[s->x0], 0, (size_t)(s->x1 - s->x0));
+                s->max_h_q = 0;
+                s->dirty = 1;
+                had_drift = 1;
             }
+            if (had_drift) sim->drift_epoch++;
         }
     }
 
@@ -436,6 +562,7 @@ void snow_sim_set_config(snow_sim *sim, const snow_cfg *cfg) {
                 shed_span(sim, excess, s->x0, s->x1, s->y, 0);
                 refresh_shelf_max(s);
                 s->dirty = 1;
+                sim->drift_epoch++;
             }
         }
     }
@@ -640,6 +767,7 @@ void snow_sim_set_shelves(snow_sim *sim, const snow_shelf_rect *rects, int count
         if (sim->shelves[s].active) active_n++;
     }
     sim->shelf_count = (int16_t)active_n;
+    sim->drift_epoch++;
 
     /* Rapid up/down menu scroll shake detector (with cooldown so a single slow
      * navigation click keeps snowdrifts smoothly attached). */
@@ -674,13 +802,50 @@ void snow_sim_set_shelves(snow_sim *sim, const snow_shelf_rect *rects, int count
 
 void snow_sim_shake(snow_sim *sim) {
     if (!sim) return;
+    if (sim->cfg.theme == SNOW_THEME_CONFETTI) {
+        /* Celebratory scatter burst on head shake or rapid menu scroll! */
+        sim->shed_events++;
+        for (int i = 0; i < SNOW_AMBIENT_CAP; i++) {
+            snow_flake *f = &sim->flakes[i];
+            if (f->kind != SNOW_FLAKE_AMBIENT) continue;
+            f->vx = (int16_t)rng_range(sim, -680, 680);
+            f->phase_step = (uint8_t)rng_range(sim, 8, 14);
+        }
+        for (int b = 0; b < 36; b++) {
+            int32_t gx = rng_range(sim, 80, SNOW_GRID_W - 80);
+            int32_t gy = rng_range(sim, 120, SNOW_GRID_H - 80);
+            int16_t vx = (int16_t)rng_range(sim, -560, 560);
+            int16_t vy = (int16_t)-rng_range(sim, 220, 480);
+            uint8_t col = (uint8_t)(1u + (rng_next(sim) % SNOW_CONFETTI_COLORS));
+            spawn_spark(sim, gx, gy, vx, vy, 2u, col, (uint8_t)rng_range(sim, 18, 28));
+        }
+        return;
+    }
+    if (sim->cfg.theme == SNOW_THEME_RAIN) {
+        /* Splash burst along active ledges when shaking in Rain mode. */
+        for (int i = 0; i < SNOW_MAX_SHELVES; i++) {
+            const snow_shelf *s = &sim->shelves[i];
+            if (!s->active) continue;
+            for (int k = 0; k < 6; k++) {
+                int32_t gx = rng_range(sim, s->x0, s->x1 - 1);
+                spawn_spark(sim, gx, s->y - 1, (int16_t)rng_range(sim, -360, 360),
+                            (int16_t)-rng_range(sim, 240, 420), 2u, 0,
+                            (uint8_t)rng_range(sim, 8, 12));
+            }
+        }
+        return;
+    }
+
+    int any = 0;
     for (int i = 0; i < SNOW_MAX_SHELVES; i++) {
         snow_shelf *s = &sim->shelves[i];
         if (!s->active || s->max_h_q == 0) continue;
         shed_span(sim, s->h, s->x0, s->x1, s->y, 1);
         s->max_h_q = 0;
         s->dirty = 1;
+        any = 1;
     }
+    if (any) sim->drift_epoch++;
 }
 
 void snow_sim_step(snow_sim *sim) {
@@ -701,8 +866,11 @@ void snow_sim_step(snow_sim *sim) {
     int32_t pitch_fp = (sim->imu_pitch_fp >= 128 && sim->imu_pitch_fp <= 448)
         ? (int32_t)sim->imu_pitch_fp : SNOW_FP_ONE;
 
+    uint8_t theme = sim->cfg.theme;
+    int accum_theme = snow_theme_accumulates(theme);
     int target = ambient_target(sim->cfg.density);
-    int can_accum = sim->cfg.accumulation != SNOW_ACCUM_OFF && sim->shelf_count > 0;
+    int can_collide = sim->shelf_count > 0 &&
+                      (!accum_theme || sim->cfg.accumulation != SNOW_ACCUM_OFF);
 
     /* Compact active-shelf index table with Y bounds so flakes skip empty slots
      * and out-of-band heights in O(1) instead of scanning all 64 shelf slots. */
@@ -711,7 +879,7 @@ void snow_sim_step(snow_sim *sim) {
     int n_active = 0;
     int global_min_y = SNOW_GRID_H;
     int global_max_y = -1;
-    if (can_accum) {
+    if (can_collide) {
         for (int s_idx = 0; s_idx < SNOW_MAX_SHELVES; s_idx++) {
             const snow_shelf *s = &sim->shelves[s_idx];
             if (!s->active) continue;
@@ -740,10 +908,38 @@ void snow_sim_step(snow_sim *sim) {
         int32_t old_gy = f->y >= 0 ? (f->y >> SNOW_FP_SHIFT) : -(((-f->y) + SNOW_FP_ONE - 1) >> SNOW_FP_SHIFT);
         int32_t sway = sin256(f->phase);
 
+        if (f->kind == SNOW_FLAKE_SPARK) {
+            if (f->age >= f->mass_q) {
+                f->kind = SNOW_FLAKE_INACTIVE;
+                continue;
+            }
+            int32_t grav = (theme == SNOW_THEME_RAIN) ? 64 : (theme == SNOW_THEME_CONFETTI ? 26 : 44);
+            int32_t vy = (int32_t)f->vy + grav;
+            if (vy > 6 * SNOW_FP_ONE) vy = 6 * SNOW_FP_ONE;
+            f->vy = (int16_t)vy;
+            f->vx = (int16_t)(((int32_t)f->vx * 240) / 256);
+            f->x += f->vx;
+            f->y += vy;
+            if (f->x < 0 || f->x >= max_x || f->y >= (SNOW_GRID_H * SNOW_FP_ONE)) {
+                f->kind = SNOW_FLAKE_INACTIVE;
+            }
+            continue;
+        }
+
         if (f->kind == SNOW_FLAKE_AMBIENT) {
-            /* Parallax wind (+ head-tracking sway) + sinusoidal flutter scaled by depth layer. */
             int32_t layer_mul = (int32_t)f->layer + 2; /* 2, 3, 4 */
-            int32_t dx = (eff_wind * layer_mul) / 3 + (sway * (int32_t)(f->layer + 1)) / 5;
+            int32_t dx;
+            if (theme == SNOW_THEME_RAIN) {
+                /* Crisp wind-slanted rain streaks with zero flutter. */
+                dx = (eff_wind * layer_mul) / 2;
+            } else if (theme == SNOW_THEME_CONFETTI) {
+                /* Wide tumbling flutter + gentle burst velocity decay. */
+                int32_t target_dx = (eff_wind * layer_mul) / 3 + (sway * (int32_t)(f->layer + 2)) / 3;
+                dx = (int32_t)f->vx + (target_dx - (int32_t)f->vx) / 4;
+            } else {
+                /* Parallax wind (+ head-tracking sway) + sinusoidal flutter scaled by depth layer. */
+                dx = (eff_wind * layer_mul) / 3 + (sway * (int32_t)(f->layer + 1)) / 5;
+            }
             int32_t dy = (pitch_fp == SNOW_FP_ONE)
                 ? (int32_t)f->vy
                 : (((int32_t)f->vy * pitch_fp) >> SNOW_FP_SHIFT);
@@ -805,10 +1001,8 @@ void snow_sim_step(snow_sim *sim) {
                 int surf_y = (int)s->y - (int)(s->h[new_gx] >> SNOW_H_SHIFT);
                 if (surf_y < 1) surf_y = 1;
                 if (old_gy <= surf_y + 1 && new_gy >= surf_y) {
-                    /* Multi-layer depth pass-through: ambient snow falls across
-                     * 3D depth planes so upper window roofs accumulate thick caps
-                     * while letting plenty of flakes drift down onto internal
-                     * text lines and lower panels. Avalanche clumps always catch. */
+                    /* Multi-layer depth pass-through so upper shelves catch flakes/drops
+                     * while letting plenty reach lower text rows and cards. */
                     if (f->kind == SNOW_FLAKE_AMBIENT) {
                         uint32_t roll = rng_next(sim) & 15u;
                         if (s->kind == SNOW_SHELF_TEXT) {
@@ -819,12 +1013,22 @@ void snow_sim_step(snow_sim *sim) {
                         }
                     }
 
+                    if (!accum_theme) {
+                        /* Rain splashes / Confetti micro-bounce on ledge hit (no white drift). */
+                        spawn_landing_fx(sim, f, new_gx, surf_y);
+                        landed = 1;
+                        break;
+                    }
+
                     uint8_t base_max = snow_sim_max_height_q(sim->cfg.accumulation, s->kind);
                     uint8_t cap = col_cap_q(s, new_gx, base_max);
                     if (s->h[new_gx] < cap ||
                         (new_gx > s->x0 && s->h[new_gx - 1] < col_cap_q(s, new_gx - 1, base_max)) ||
                         (new_gx + 1 < s->x1 && s->h[new_gx + 1] < col_cap_q(s, new_gx + 1, base_max))) {
                         deposit_mass(sim, s, new_gx, f->mass_q);
+                        if (f->kind == SNOW_FLAKE_AMBIENT) {
+                            spawn_landing_fx(sim, f, new_gx, surf_y);
+                        }
                         landed = 1;
                         break;
                     }
@@ -841,9 +1045,14 @@ void snow_sim_step(snow_sim *sim) {
         }
     }
 
-    /* Smooth drifts via angle-of-repose relaxation. */
-    for (int a = 0; a < n_active; a++) {
-        relax_shelf(sim, &sim->shelves[active_idx[a]]);
+    /* Natural slow drift settling / melting + angle-of-repose relaxation. */
+    if (accum_theme && n_active > 0) {
+        int do_melt = (sim->tick % SNOW_MELT_INTERVAL_TICKS) == 0u;
+        for (int a = 0; a < n_active; a++) {
+            snow_shelf *s = &sim->shelves[active_idx[a]];
+            if (do_melt) melt_shelf(sim, s);
+            relax_shelf(sim, s);
+        }
     }
 }
 
@@ -853,6 +1062,7 @@ void snow_sim_stats(const snow_sim *sim, snow_stats *out) {
     for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
         if (sim->flakes[i].kind == SNOW_FLAKE_AMBIENT) out->active_ambient++;
         else if (sim->flakes[i].kind == SNOW_FLAKE_SHED) out->active_shed++;
+        else if (sim->flakes[i].kind == SNOW_FLAKE_SPARK) out->active_sparks++;
     }
     for (int s = 0; s < SNOW_MAX_SHELVES; s++) {
         const snow_shelf *sh = &sim->shelves[s];

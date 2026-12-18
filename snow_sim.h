@@ -47,6 +47,8 @@ enum snow_accum {
 enum snow_theme {
     SNOW_THEME_SNOW = 0,
     SNOW_THEME_XMAS = 1,
+    SNOW_THEME_RAIN = 2,
+    SNOW_THEME_CONFETTI = 3,
 };
 
 enum snow_shelf_kind {
@@ -58,15 +60,17 @@ enum snow_flake_kind {
     SNOW_FLAKE_INACTIVE = 0,
     SNOW_FLAKE_AMBIENT = 1,
     SNOW_FLAKE_SHED = 2,
+    SNOW_FLAKE_SPARK = 3, /* landing snow-dust, rain splash, or micro-bounce */
 };
 
 typedef struct snow_cfg {
     uint8_t enabled;
-    uint8_t density;       /* enum snow_density */
-    uint8_t wind;          /* enum snow_wind */
-    uint8_t accumulation;  /* enum snow_accum */
-    uint8_t theme;         /* enum snow_theme */
-    uint8_t head_tracking; /* 0 = Off, 1 = On */
+    uint8_t density;        /* enum snow_density */
+    uint8_t wind;           /* enum snow_wind */
+    uint8_t accumulation;   /* enum snow_accum */
+    uint8_t theme;          /* enum snow_theme */
+    uint8_t head_tracking;  /* 0 = Off, 1 = On */
+    uint8_t hide_in_flight; /* 0 = Off, 1 = hide during live FPV video when no menu is open */
 } snow_cfg;
 
 typedef struct snow_shelf_rect {
@@ -106,6 +110,7 @@ typedef struct snow_shelf {
 typedef struct snow_stats {
     uint32_t active_ambient;
     uint32_t active_shed;
+    uint32_t active_sparks;
     uint32_t active_shelves;
     uint32_t total_drift_q;
     uint32_t max_drift_q;
@@ -117,6 +122,7 @@ typedef struct snow_sim {
     uint32_t rng;
     uint32_t tick;
     uint32_t shed_events;
+    uint32_t drift_epoch; /* increments whenever any shelf drift/geometry changes */
     int16_t wind_fp;      /* current global wind in Q8.8 */
     int16_t imu_wind_fp;  /* head-tracking lateral drift impulse in Q8.8 */
     int16_t imu_pitch_fp; /* head-tracking fall-speed factor in Q8.8 (256 = 1.0x) */
@@ -151,6 +157,12 @@ void snow_sim_step(snow_sim *sim);
 
 /* Maximum drift height in quarter-cells for a given accumulation mode and shelf kind. */
 uint8_t snow_sim_max_height_q(uint8_t accumulation, uint8_t shelf_kind);
+
+/* Returns 1 if the given theme accumulates white snowdrifts (Snow / Xmas). */
+int snow_theme_accumulates(uint8_t theme);
+
+/* Returns 1 when overlay should hide to keep live FPV video unobstructed. */
+int snow_should_hide_in_flight(uint8_t hide_in_flight, int bg_visible, int menu_open);
 
 /* Collect summary metrics for diagnostics and unit tests. */
 void snow_sim_stats(const snow_sim *sim, snow_stats *out);

@@ -88,4 +88,16 @@ static const uint8_t SNOW_SPRITES[SNOW_SPRITE_COUNT][SNOW_SPRITE_H][SNOW_SPRITE_
     },
 };
 
+#define SNOW_CONFETTI_COLORS 6
+
+/* Strictly premultiplied festive confetti palette (BGRA in little-endian memory). */
+static const uint32_t SNOW_CONFETTI_PAL[SNOW_CONFETTI_COLORS] = {
+    SNOW_PREMUL(244, 255,  72,  88),     /* 0: coral red */
+    SNOW_PREMUL(246, 255, 214,  58),     /* 1: sunny yellow */
+    SNOW_PREMUL(244,  56, 214, 255),     /* 2: sky cyan */
+    SNOW_PREMUL(244,  76, 232, 134),     /* 3: mint green */
+    SNOW_PREMUL(244, 242,  92, 236),     /* 4: vivid magenta */
+    SNOW_PREMUL(244, 255, 152,  48),     /* 5: warm orange */
+};
+
 #endif /* SNOW_SPRITES_H */

@@ -76,6 +76,7 @@ static volatile uint32_t g_cfg_word;
 static volatile uint32_t g_imu_word = ((uint32_t)(uint16_t)SNOW_IMU_PITCH_NEUTRAL) << 16;
 static volatile int g_imu_connected;
 static volatile uint32_t g_imu_samples;
+static volatile int g_flight_hidden;
 static volatile int g_shake_pending;
 static volatile int g_ui_pending;
 
@@ -122,6 +123,8 @@ static struct {
     void *vmt_group;
     void *vmt_text;
     void *vmt_bg;
+    void *vmt_menu;
+    void *vmt_dialog;
     void *vmt_menu_item;
     void *vmt_vlist;
     void *vmt_border;
@@ -132,6 +135,8 @@ static struct {
 static int g_u_ok = -1;
 
 /* UI-thread owned state (all accessed strictly on ew_gui_thread). */
+static int g_ew_menu_open;
+static int g_last_flight_hide;
 static uint32_t *g_fbs[MAX_FB];
 static int g_nfbs;
 static uint32_t *g_front_fb;
@@ -299,7 +304,8 @@ static uint32_t pack_cfg(const snow_cfg *c) {
            (((uint32_t)(c->wind & 3u)) << 4) |
            (((uint32_t)(c->accumulation & 3u)) << 6) |
            (((uint32_t)(c->theme & 3u)) << 8) |
-           (((uint32_t)(c->head_tracking & 1u)) << 10);
+           (((uint32_t)(c->head_tracking & 1u)) << 10) |
+           (((uint32_t)(c->hide_in_flight & 1u)) << 11);
 }
 
 static snow_cfg unpack_cfg(uint32_t w) {
@@ -311,6 +317,7 @@ static snow_cfg unpack_cfg(uint32_t w) {
     c.accumulation = (uint8_t)((w >> 6) & 3u);
     c.theme = (uint8_t)((w >> 8) & 3u);
     c.head_tracking = (uint8_t)((w >> 10) & 1u);
+    c.hide_in_flight = (uint8_t)((w >> 11) & 1u);
     return c;
 }
 
@@ -344,18 +351,20 @@ static uint8_t parse_accum(const char *s) {
 static uint8_t parse_theme(const char *s) {
     if (!s) return SNOW_THEME_SNOW;
     if (!strcmp(s, "Xmas")) return SNOW_THEME_XMAS;
+    if (!strcmp(s, "Rain")) return SNOW_THEME_RAIN;
+    if (!strcmp(s, "Confetti")) return SNOW_THEME_CONFETTI;
     return SNOW_THEME_SNOW;
 }
 
 static void load_config(void) {
-    static const char *const keys[6] = {
-        "enabled", "density", "wind", "accumulation", "theme", "head_tracking"
+    static const char *const keys[7] = {
+        "enabled", "density", "wind", "accumulation", "theme", "head_tracking", "hide_in_flight"
     };
     char v0[32] = "1", v1[32] = "Normal", v2[32] = "Breeze",
-         v3[32] = "High", v4[32] = "Snow", v5[32] = "0";
-    char *outs[6] = { v0, v1, v2, v3, v4, v5 };
+         v3[32] = "High", v4[32] = "Snow", v5[32] = "0", v6[32] = "0";
+    char *outs[7] = { v0, v1, v2, v3, v4, v5, v6 };
 
-    for (int i = 0; i < 6; i++) {
+    for (int i = 0; i < 7; i++) {
         H->cfg_get(NULL, keys[i], outs[i], (int)sizeof v0);
     }
 
@@ -367,6 +376,7 @@ static void load_config(void) {
     c.accumulation = parse_accum(v3);
     c.theme = parse_theme(v4);
     c.head_tracking = parse_bool_on(v5, 0);
+    c.hide_in_flight = parse_bool_on(v6, 0);
     __atomic_store_n(&g_cfg_word, pack_cfg(&c), __ATOMIC_RELEASE);
 }
 
@@ -398,7 +408,7 @@ __attribute__((visibility("default"))) int CoreRoot__DoesNeedUpdate(void *root) 
         int hidden = g_disp && g_disp->gui_hidden && g_disp->gui_hidden();
         unsigned long cur_frames = g_disp && g_disp->frames ? g_disp->frames() : 0;
         refresh_front_fb(cur_frames);
-        if (cfg.enabled && !hidden) {
+        if (cfg.enabled && !hidden && !__atomic_load_n(&g_flight_hidden, __ATOMIC_ACQUIRE)) {
             uint32_t *fb = pick_front_fb();
             if (fb) snow_patch_stamp(&g_patch, &g_sim, fb, TG_SCREEN_W, TG_SCREEN_H, TG_SCREEN_W);
         }
@@ -595,6 +605,8 @@ static int ew_ui_load(void) {
     S(text_visible, "ViewsText_OnGetVisible");
     S(text_opacity, "ViewsText_OnGetOpacity");
     S(vmt_bg, "__vmt_DuBackgroundBackgroundLayer");
+    S(vmt_menu, "__vmt_DuThemedControlsMenu");
+    S(vmt_dialog, "__vmt_DuGlobalDialogsGlobalDialog");
     S(vmt_text, "__vmt_ViewsText");
     S(vmt_menu_item, "__vmt_DuThemedControlsMenuItem");
     S(vmt_vlist, "__vmt_CoreVerticalList");
@@ -645,7 +657,24 @@ static int ew_is_dji_panel(void *obj) {
  * cards, dialogs, toasts, and float windows (checked against the clean framebuffer),
  * plus visible DuThemedControlsMenuItem rows and ViewsText leaves clipped inside
  * those verified panels. Transparent layout containers in open sky are excluded. */
-static void ew_walk_bfs(void *root, const uint32_t *fb, snow_shelf_rect *out, int *nout) {
+static int ew_bg_is_visible(void *root) {
+    if (!root || !U.vmt_bg || !U.count_views || !U.view_at || !U.get_visible) return 1;
+    int n = U.count_views(root);
+    if (n <= 0 || n > 256) return 1;
+    for (int i = 0; i < n; i++) {
+        void *v = U.view_at(root, i);
+        if (v && vmt_of(v) == U.vmt_bg) {
+            if (!U.get_visible(v)) return 0;
+            if (U.get_opacity && U.get_opacity(v) < 16) return 0;
+            return 1;
+        }
+    }
+    return 1;
+}
+
+static void ew_walk_bfs(void *root, const uint32_t *fb, snow_shelf_rect *out, int *nout,
+                        int *menu_open_out) {
+    if (menu_open_out) *menu_open_out = 0;
     struct {
         void *grp;
         int ox, oy, depth;
@@ -734,6 +763,11 @@ static void ew_walk_bfs(void *root, const uint32_t *fb, snow_shelf_rect *out, in
                 cand.pad = 0;
                 if (cand.x1 - cand.x0 >= 14 && shelf_has_visible_edge(fb, &cand)) {
                     snow_mask_merge(out, nout, SNOW_MAX_SHELVES, &cand, 1);
+                    if (menu_open_out &&
+                        ((U.vmt_menu && ew_is_a(v, U.vmt_menu)) ||
+                         (U.vmt_dialog && ew_is_a(v, U.vmt_dialog)))) {
+                        *menu_open_out = 1;
+                    }
                     child_in_panel = 1;
                     child_in_item = 0;
                     child_in_vlist = 0;
@@ -814,6 +848,8 @@ static void ui_step(void *arg) {
 
     if (!cfg.enabled || hidden || !root) {
         snow_patch_restore(&g_patch);
+        __atomic_store_n(&g_flight_hidden, 0, __ATOMIC_RELEASE);
+        g_last_flight_hide = 0;
         g_ui_ticks = 0;
         memset(&g_perf, 0, sizeof g_perf);
         __atomic_store_n(&g_ui_pending, 0, __ATOMIC_RELEASE);
@@ -846,7 +882,7 @@ static void ui_step(void *arg) {
         snow_patch_restore(&g_patch);
         g_last_ui_frames = cur_frames;
         g_ew_nshelves = 0;
-        ew_walk_bfs(root, fb, g_ew_shelves, &g_ew_nshelves);
+        ew_walk_bfs(root, fb, g_ew_shelves, &g_ew_nshelves, &g_ew_menu_open);
         g_perf.sum_ew_us += mono_us() - te0;
         g_perf.ew_runs++;
     }
@@ -870,6 +906,23 @@ static void ui_step(void *arg) {
     if (ext_changed || rescan_ew) {
         snow_mask_merge(merged, &nmerged, SNOW_MAX_SHELVES, g_ew_shelves, g_ew_nshelves);
         snow_sim_set_shelves(&g_sim, merged, nmerged);
+    }
+
+    /* Hide in flight: keep live FPV video (DJI O4/O3 or Analog, where idle
+     * DuBackgroundBackgroundLayer is hidden) 100% clear whenever no menu is open. */
+    int bg_vis = ew_ready ? ew_bg_is_visible(root) : 1;
+    int menu_open = (ext_count > 0) || (g_ew_menu_open > 0);
+    int flight_hide = snow_should_hide_in_flight(cfg.hide_in_flight, bg_vis, menu_open);
+    __atomic_store_n(&g_flight_hidden, flight_hide, __ATOMIC_RELEASE);
+    if (flight_hide != g_last_flight_hide) {
+        g_last_flight_hide = flight_hide;
+        TG_LOG(H, TG_INFO, "hide in flight: %s",
+               flight_hide ? "active (live FPV video)" : "resumed");
+    }
+    if (flight_hide) {
+        snow_patch_restore(&g_patch);
+        __atomic_store_n(&g_ui_pending, 0, __ATOMIC_RELEASE);
+        return;
     }
 
     if (__atomic_exchange_n(&g_shake_pending, 0, __ATOMIC_ACQ_REL)) {
@@ -1051,8 +1104,9 @@ static void *worker(void *arg) {
         int running = cfg.enabled && !hidden && __atomic_load_n(&g_root, __ATOMIC_ACQUIRE) != NULL;
         uint64_t now_us = mono_us();
 
-        /* Manage optional core.hub IMU subscription (only held when running + enabled). */
-        if (running && cfg.head_tracking) {
+        /* Manage optional core.hub IMU subscription (paused while hidden in flight). */
+        int imu_want = running && cfg.head_tracking && !__atomic_load_n(&g_flight_hidden, __ATOMIC_ACQUIRE);
+        if (imu_want) {
             if (hub_fd < 0 && now_us >= next_hub_try_us) {
                 hub_fd = hub_try_connect(&imu, now_us, &next_hub_try_us,
                                          &hub_backoff_us, &hub_err_logged);
@@ -1233,7 +1287,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     }
 
     snow_cfg c = unpack_cfg(__atomic_load_n(&g_cfg_word, __ATOMIC_ACQUIRE));
-    TG_LOG(H, TG_INFO, "ready (enabled=%u density=%u wind=%u accum=%u theme=%u head_tracking=%u)",
-           c.enabled, c.density, c.wind, c.accumulation, c.theme, c.head_tracking);
+    TG_LOG(H, TG_INFO, "ready (enabled=%u density=%u wind=%u accum=%u theme=%u head_tracking=%u hide_in_flight=%u)",
+           c.enabled, c.density, c.wind, c.accumulation, c.theme, c.head_tracking, c.hide_in_flight);
     return 0;
 }
