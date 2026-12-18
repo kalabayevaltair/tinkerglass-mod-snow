@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "snow_render.h"
+#include "snow_sprites.h"
 
 #include <string.h>
 
@@ -87,9 +88,54 @@ static inline void put_px(uint8_t *dst_bgra, int dst_w, int dst_h, int pitch_byt
     *p = blend_premul(*p, premul);
 }
 
+static void draw_sprite_px(uint8_t *dst_bgra, int dst_w, int dst_h, int pitch_bytes,
+                           int cx, int cy, uint8_t sprite, int scale, snow_span *box_out) {
+    int px_scale = scale > 1 ? 2 : 1;
+    int half_w = (SNOW_SPRITE_W * px_scale) / 2;
+    int half_h = (SNOW_SPRITE_H * px_scale) / 2;
+    int x0 = cx - half_w;
+    int y0 = cy - half_h;
+    const uint8_t (*bmp)[SNOW_SPRITE_W] = SNOW_SPRITES[sprite - 1u];
+
+    for (int sy = 0; sy < SNOW_SPRITE_H; sy++) {
+        for (int sx = 0; sx < SNOW_SPRITE_W; sx++) {
+            uint8_t idx = bmp[sy][sx];
+            if (idx == 0) continue;
+            uint32_t c = SNOW_SPRITE_PAL[idx];
+            for (int ry = 0; ry < px_scale; ry++) {
+                for (int rx = 0; rx < px_scale; rx++) {
+                    put_px(dst_bgra, dst_w, dst_h, pitch_bytes,
+                           x0 + sx * px_scale + rx, y0 + sy * px_scale + ry, c);
+                }
+            }
+        }
+    }
+
+    if (box_out) {
+        int bx0 = x0 < 0 ? 0 : x0;
+        int by0 = y0 < 0 ? 0 : y0;
+        int bx1 = x0 + SNOW_SPRITE_W * px_scale;
+        int by1 = y0 + SNOW_SPRITE_H * px_scale;
+        if (bx1 > dst_w) bx1 = dst_w;
+        if (by1 > dst_h) by1 = dst_h;
+        if (bx0 < bx1 && by0 < by1) {
+            box_out->x0 = (int16_t)bx0;
+            box_out->y0 = (int16_t)by0;
+            box_out->x1 = (int16_t)bx1;
+            box_out->y1 = (int16_t)by1;
+        } else {
+            box_out->x0 = box_out->y0 = box_out->x1 = box_out->y1 = 0;
+        }
+    }
+}
+
 static void draw_flake_px(uint8_t *dst_bgra, int dst_w, int dst_h, int pitch_bytes,
-                          int cx, int cy, uint8_t kind, uint8_t layer, int scale,
-                          snow_span *box_out) {
+                          int cx, int cy, uint8_t kind, uint8_t layer, uint8_t sprite,
+                          int scale, snow_span *box_out) {
+    if (sprite >= 1u && sprite <= SNOW_SPRITE_COUNT) {
+        draw_sprite_px(dst_bgra, dst_w, dst_h, pitch_bytes, cx, cy, sprite, scale, box_out);
+        return;
+    }
     int rad;
     uint32_t core, halo;
 
@@ -272,9 +318,10 @@ int snow_render_update_bgra(snow_render_state *st, const snow_sim *sim,
             if (f->kind == SNOW_FLAKE_INACTIVE || f->layer != pass) continue;
             int cx = fp_to_px_dim(f->x, dst_w, SNOW_GRID_W);
             int cy = fp_to_px_dim(f->y, dst_h, SNOW_GRID_H);
-            if (cx < -8 || cy < -8 || cx >= dst_w + 8 || cy >= dst_h + 8) continue;
+            if (cx < -16 || cy < -16 || cx >= dst_w + 16 || cy >= dst_h + 16) continue;
             snow_span box = { 0, 0, 0, 0 };
-            draw_flake_px(dst_bgra, dst_w, dst_h, pitch_bytes, cx, cy, f->kind, f->layer, eff_scale, &box);
+            draw_flake_px(dst_bgra, dst_w, dst_h, pitch_bytes, cx, cy,
+                          f->kind, f->layer, f->sprite, eff_scale, &box);
             if (box.x1 > box.x0 && box.y1 > box.y0 && st->n_flakes < SNOW_MAX_FLAKES) {
                 st->prev_flakes[st->n_flakes++] = box;
                 dirty_add(&dirty, box.x0, box.y0, box.x1, box.y1, dst_w, dst_h);
@@ -354,8 +401,9 @@ void snow_render_composite_argb(const snow_sim *sim, uint32_t *canvas,
             if (f->kind == SNOW_FLAKE_INACTIVE || f->layer != pass) continue;
             int cx = fp_to_px_dim(f->x, w, SNOW_GRID_W);
             int cy = fp_to_px_dim(f->y, h, SNOW_GRID_H);
-            if (cx < -8 || cy < -8 || cx >= w + 8 || cy >= h + 8) continue;
-            draw_flake_px(dst, w, h, pitch_bytes, cx, cy, f->kind, f->layer, eff_scale, NULL);
+            if (cx < -16 || cy < -16 || cx >= w + 16 || cy >= h + 16) continue;
+            draw_flake_px(dst, w, h, pitch_bytes, cx, cy,
+                          f->kind, f->layer, f->sprite, eff_scale, NULL);
         }
     }
 }

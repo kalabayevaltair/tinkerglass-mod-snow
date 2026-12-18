@@ -4,6 +4,6 @@
 
 #define TG_SNOW_CTL_SOCKET "tg.snow.ctl"
 #define TG_SNOW_CTL_MAGIC 1397641047
-#define TG_SNOW_FPS 20
+#define TG_SNOW_FPS 30
 
 #endif /* TG_SNOW_CONTRACT_H */

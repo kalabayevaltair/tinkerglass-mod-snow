@@ -44,6 +44,11 @@ enum snow_accum {
     SNOW_ACCUM_HIGH = 2,
 };
 
+enum snow_theme {
+    SNOW_THEME_SNOW = 0,
+    SNOW_THEME_XMAS = 1,
+};
+
 enum snow_shelf_kind {
     SNOW_SHELF_WINDOW = 0,
     SNOW_SHELF_TEXT = 1,
@@ -57,9 +62,11 @@ enum snow_flake_kind {
 
 typedef struct snow_cfg {
     uint8_t enabled;
-    uint8_t density;      /* enum snow_density */
-    uint8_t wind;         /* enum snow_wind */
-    uint8_t accumulation; /* enum snow_accum */
+    uint8_t density;       /* enum snow_density */
+    uint8_t wind;          /* enum snow_wind */
+    uint8_t accumulation;  /* enum snow_accum */
+    uint8_t theme;         /* enum snow_theme */
+    uint8_t head_tracking; /* 0 = Off, 1 = On */
 } snow_cfg;
 
 typedef struct snow_shelf_rect {
@@ -82,6 +89,7 @@ typedef struct snow_flake {
     uint8_t phase_step;   /* oscillator speed per tick */
     uint8_t mass_q;       /* snow mass in quarter-cells deposited on landing */
     uint8_t age;          /* ticks since spawn (saturated at 255) */
+    uint8_t sprite;       /* enum snow_sprite_id (0 = snowflake, 1..4 = Xmas sprite) */
 } snow_flake;
 
 typedef struct snow_shelf {
@@ -110,7 +118,14 @@ typedef struct snow_sim {
     uint32_t tick;
     uint32_t shed_events;
     int16_t wind_fp;      /* current global wind in Q8.8 */
+    int16_t imu_wind_fp;  /* head-tracking lateral drift impulse in Q8.8 */
+    int16_t imu_pitch_fp; /* head-tracking fall-speed factor in Q8.8 (256 = 1.0x) */
     int16_t shelf_count;
+    int32_t scroll_energy;          /* vertical menu scroll shake accumulator */
+    uint32_t scroll_last_tick;      /* tick of last menu shelf vertical shift */
+    uint32_t scroll_cooldown_until; /* tick until next scroll-shake is allowed */
+    int8_t scroll_last_dir;         /* -1 = up, +1 = down, 0 = none */
+    uint8_t scroll_reversals;       /* rapid up<->down reversal count */
     snow_flake flakes[SNOW_MAX_FLAKES];
     snow_shelf shelves[SNOW_MAX_SHELVES];
 } snow_sim;
@@ -120,6 +135,9 @@ void snow_sim_init(snow_sim *sim, const snow_cfg *cfg, uint32_t seed);
 
 /* Update live settings. Turning accumulation Off immediately sheds existing drifts. */
 void snow_sim_set_config(snow_sim *sim, const snow_cfg *cfg);
+
+/* Apply head-tracking wind impulse and pitch fall-speed factor (Q8.8). */
+void snow_sim_set_imu(snow_sim *sim, int16_t wind_fp, int16_t pitch_scale_fp);
 
 /* Replace active shelf geometry. Disappeared, moved, or trimmed shelf segments
  * immediately shed their accumulated snow into falling avalanche flakes. */

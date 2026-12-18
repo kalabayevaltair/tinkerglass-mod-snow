@@ -4,9 +4,9 @@
   "sdk": "^1.0.0",
   "id": "snow",
   "name": "Snow",
-  "version": "1.0.0",
-  "summary": "Falling snow over the goggles UI that drifts on windows and text, and avalanches when they close.",
-  "description": "Draws lightweight 20 fps parallax snow over the DJI Goggles 3 UI via direct scanout front-buffer patching with zero Embedded Wizard full-screen redraws, 100% joystick passthrough, and zero eMMC flash writes. Snow accumulates into smooth drifts on visible DJI panels, tg_ui popups, and text lines; closing or moving a window dislodges its snow cap into tumbling avalanche clumps.",
+  "version": "1.1.0",
+  "summary": "Falling snow & Xmas sprites over the goggles UI with window/text snowdrifts, avalanches, and IMU head-tracking.",
+  "description": "Draws lightweight 20 fps parallax snow (or festive Xmas pixel-art sprites) over the DJI Goggles 3 UI via direct scanout front-buffer patching with zero Embedded Wizard full-screen redraws, 100% joystick passthrough, and zero eMMC flash writes. Snow accumulates into smooth drifts on visible DJI panels, tg_ui popups, and text lines; closing a window or shaking your head with optional core.hub IMU head-tracking dislodges drifts into tumbling avalanches.",
   "authors": ["kalabayevaltair"],
   "license": "AGPL-3.0-or-later",
   "links": {
@@ -18,16 +18,18 @@
   "requires": { "core.display": "^1.0.0" },
   "capabilities": [
     "draws a non-interactive snow layer directly on the GUI scanout framebuffer with reverse-order pixel restore",
-    "reads visible UI bounds and popup pixels in RAM to accumulate snowdrifts"
+    "reads visible UI bounds and popup pixels in RAM to accumulate snowdrifts",
+    "optionally subscribes to core.hub IMU attitude for head-tracked wind sway, pitch modulation, and shake avalanches"
   ],
   "images": [
+    "docs/goggles_v110_xmas.png",
+    "docs/goggles_v110_dji_menu.png",
     "docs/goggles_v5_home.png",
-    "docs/goggles_v5_snow_page.png",
     "docs/goggles_v5_after_close.png"
   ],
   "build": {
     "preload": {
-      "src": ["snow.c", "snow_sim.c", "snow_mask.c", "snow_render.c", "snow_patch.c"],
+      "src": ["snow.c", "snow_sim.c", "snow_mask.c", "snow_render.c", "snow_patch.c", "snow_imu.c"],
       "cflags": ["-Wall", "-Wextra"]
     },
     "bins": {
@@ -79,6 +81,21 @@
       "options": ["Off", "Low", "High"],
       "live": true,
       "help": "Maximum height of snowdrifts on windows and text."
+    },
+    "theme": {
+      "type": "enum",
+      "label": "Theme",
+      "default": "Snow",
+      "options": ["Snow", "Xmas"],
+      "live": true,
+      "help": "Classic snowflakes or Xmas mode with festive pixel ornaments, stars, candy canes, and trees."
+    },
+    "head_tracking": {
+      "type": "bool",
+      "label": "Head tracking",
+      "default": false,
+      "live": true,
+      "help": "Use goggles IMU for head-turn sway, pitch speed modulation, and shake-to-avalanche (silently falls back if IMU is unavailable)."
     }
   }
 }

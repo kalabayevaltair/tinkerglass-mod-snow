@@ -32,6 +32,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -47,10 +48,12 @@
 #include <unistd.h>
 
 #include "tg.h"
+#include "tg_hub.h"
 #include "tg_popup.h"
 
 #define SNOW_HAS_CONTRACT 1
 #include "snow_ctl_proto.h"
+#include "snow_imu.h"
 #include "snow_mask.h"
 #include "snow_patch.h"
 #include "snow_sim.h"
@@ -67,8 +70,12 @@ static const tg_display_api *g_disp;
 static volatile int g_active;
 static void *volatile g_root;
 
-/* Packed snow_cfg atomic word: enabled | (density<<8) | (wind<<16) | (accum<<24). */
+/* Packed snow_cfg atomic word:
+ * enabled:1 | density:2<<2 | wind:2<<4 | accum:2<<6 | theme:2<<8 | head_tracking:1<<10. */
 static volatile uint32_t g_cfg_word;
+static volatile uint32_t g_imu_word = ((uint32_t)(uint16_t)SNOW_IMU_PITCH_NEUTRAL) << 16;
+static volatile int g_imu_connected;
+static volatile uint32_t g_imu_samples;
 static volatile int g_shake_pending;
 static volatile int g_ui_pending;
 
@@ -83,6 +90,7 @@ static uint64_t mono_us(void) {
 
 /* Explicit visible DJI card/menu/dialog/toast classes (excludes transparent layout CoreGroups). */
 static const char *const EW_PANEL_CLASSES[] = {
+    "__vmt_DuThemedControlsMenu",
     "__vmt_DuThemedControlsMainMenu",
     "__vmt_DuThemedControlsMoreMenu",
     "__vmt_DuThemedControlsLevel2Menu",
@@ -90,12 +98,16 @@ static const char *const EW_PANEL_CLASSES[] = {
     "__vmt_DuThemedControlsInPageMenu",
     "__vmt_DuThemedControlsInViewMenu",
     "__vmt_DuThemedControlsMessageBox",
+    "__vmt_DuThemedControlsToast",
+    "__vmt_DuThemedControlsCapsule",
+    "__vmt_DuThemedControlsFloatWindow",
+    "__vmt_DuCardCard",
     "__vmt_MxMessageBoxMessageBox",
     "__vmt_DuGlobalDialogsGlobalDialog",
     "__vmt_DuNotificationViewToast",
     "__vmt_DuNotificationViewCapsule",
     "__vmt_DuNotificationViewFloatWindow",
-    "__vmt_DuThemedControlsFloatWindow",
+    "__vmt_DuNotificationViewHintWindowView",
 };
 #define EW_PANEL_CLASS_COUNT ((int)(sizeof EW_PANEL_CLASSES / sizeof EW_PANEL_CLASSES[0]))
 
@@ -110,6 +122,10 @@ static struct {
     void *vmt_group;
     void *vmt_text;
     void *vmt_bg;
+    void *vmt_menu_item;
+    void *vmt_vlist;
+    void *vmt_border;
+    void *vmt_frame;
     void *vmt_panels[EW_PANEL_CLASS_COUNT];
     int npanels;
 } U;
@@ -245,19 +261,56 @@ static uint32_t *pick_front_fb(void) {
     return NULL;
 }
 
+static void refresh_front_fb(unsigned long cur_frames) {
+    if (g_nfbs == 0 && discover_fbs() == 0) return;
+    if (!g_fb_flip_pending && cur_frames == g_last_fb_frames && g_front_fb) return;
+
+    /* Ensure our own snow isn't skewing the hash check. */
+    snow_patch_restore(&g_patch);
+
+    int matched = -1;
+    if (g_fb_flip_pending) {
+        for (int i = 0; i < g_nfbs; i++) {
+            if (fb_sample_hash(g_fbs[i]) != g_pre_hash[i]) {
+                matched = i;
+                break;
+            }
+        }
+    }
+    if (matched >= 0) {
+        g_front_fb = g_fbs[matched];
+    } else if (g_nfbs == 2 && g_front_fb && cur_frames > g_last_fb_frames &&
+               ((cur_frames - g_last_fb_frames) & 1UL) != 0UL) {
+        /* Fallback for tiny dirty rects that missed our 64-point hash:
+         * gfx0 alternates between its 2 dmabufs on odd frame-count deltas. */
+        uint32_t *other = (g_front_fb == g_fbs[0]) ? g_fbs[1] : g_fbs[0];
+        if (!fb_is_blank(other)) g_front_fb = other;
+    }
+
+    g_fb_flip_pending = 0;
+    g_last_fb_frames = cur_frames;
+}
+
 /* ---- Live configuration helpers ------------------------------------------- */
 
 static uint32_t pack_cfg(const snow_cfg *c) {
-    return (uint32_t)c->enabled | ((uint32_t)c->density << 8) |
-           ((uint32_t)c->wind << 16) | ((uint32_t)c->accumulation << 24);
+    return ((uint32_t)(c->enabled & 1u)) |
+           (((uint32_t)(c->density & 3u)) << 2) |
+           (((uint32_t)(c->wind & 3u)) << 4) |
+           (((uint32_t)(c->accumulation & 3u)) << 6) |
+           (((uint32_t)(c->theme & 3u)) << 8) |
+           (((uint32_t)(c->head_tracking & 1u)) << 10);
 }
 
 static snow_cfg unpack_cfg(uint32_t w) {
     snow_cfg c;
+    memset(&c, 0, sizeof c);
     c.enabled = (uint8_t)(w & 1u);
-    c.density = (uint8_t)((w >> 8) & 3u);
-    c.wind = (uint8_t)((w >> 16) & 3u);
-    c.accumulation = (uint8_t)((w >> 24) & 3u);
+    c.density = (uint8_t)((w >> 2) & 3u);
+    c.wind = (uint8_t)((w >> 4) & 3u);
+    c.accumulation = (uint8_t)((w >> 6) & 3u);
+    c.theme = (uint8_t)((w >> 8) & 3u);
+    c.head_tracking = (uint8_t)((w >> 10) & 1u);
     return c;
 }
 
@@ -288,20 +341,32 @@ static uint8_t parse_accum(const char *s) {
     return SNOW_ACCUM_HIGH;
 }
 
-static void load_config(void) {
-    static const char *const keys[4] = { "enabled", "density", "wind", "accumulation" };
-    char v0[32] = "1", v1[32] = "Normal", v2[32] = "Breeze", v3[32] = "High";
-    char *outs[4] = { v0, v1, v2, v3 };
+static uint8_t parse_theme(const char *s) {
+    if (!s) return SNOW_THEME_SNOW;
+    if (!strcmp(s, "Xmas")) return SNOW_THEME_XMAS;
+    return SNOW_THEME_SNOW;
+}
 
-    for (int i = 0; i < 4; i++) {
+static void load_config(void) {
+    static const char *const keys[6] = {
+        "enabled", "density", "wind", "accumulation", "theme", "head_tracking"
+    };
+    char v0[32] = "1", v1[32] = "Normal", v2[32] = "Breeze",
+         v3[32] = "High", v4[32] = "Snow", v5[32] = "0";
+    char *outs[6] = { v0, v1, v2, v3, v4, v5 };
+
+    for (int i = 0; i < 6; i++) {
         H->cfg_get(NULL, keys[i], outs[i], (int)sizeof v0);
     }
 
     snow_cfg c;
+    memset(&c, 0, sizeof c);
     c.enabled = parse_bool_on(v0, 1);
     c.density = parse_density(v1);
     c.wind = parse_wind(v2);
     c.accumulation = parse_accum(v3);
+    c.theme = parse_theme(v4);
+    c.head_tracking = parse_bool_on(v5, 0);
     __atomic_store_n(&g_cfg_word, pack_cfg(&c), __ATOMIC_RELEASE);
 }
 
@@ -322,9 +387,21 @@ __attribute__((visibility("default"))) int CoreRoot__DoesNeedUpdate(void *root) 
     if (active && need) {
         /* Restore clean framebuffer BEFORE EW renders any dirty UI region. */
         snow_patch_restore(&g_patch);
+        if (g_nfbs == 0) discover_fbs();
         for (int i = 0; i < g_nfbs; i++) g_pre_hash[i] = fb_sample_hash(g_fbs[i]);
         g_fb_flip_pending = 1;
         g_perf.ew_redraws++;
+    } else if (active && !need && g_fb_flip_pending && g_sim_ready) {
+        /* EW just finished updating and flipped gfx0: re-stamp immediately so
+         * UI scrolling/updates never produce a blank blink between snow ticks. */
+        snow_cfg cfg = unpack_cfg(__atomic_load_n(&g_cfg_word, __ATOMIC_ACQUIRE));
+        int hidden = g_disp && g_disp->gui_hidden && g_disp->gui_hidden();
+        unsigned long cur_frames = g_disp && g_disp->frames ? g_disp->frames() : 0;
+        refresh_front_fb(cur_frames);
+        if (cfg.enabled && !hidden) {
+            uint32_t *fb = pick_front_fb();
+            if (fb) snow_patch_stamp(&g_patch, &g_sim, fb, TG_SCREEN_W, TG_SCREEN_H, TG_SCREEN_W);
+        }
     }
     return need;
 }
@@ -372,6 +449,7 @@ typedef struct {
     int fd;
     ino_t ino;
     uint32_t last_seq;
+    uint64_t last_scan_us;
     snow_shelf_rect shelves[SNOW_MAX_SHELVES];
     int nshelves;
 } pop_reader;
@@ -397,6 +475,7 @@ static void pop_reader_close(pop_reader *r) {
     r->len = 0;
     r->ino = 0;
     r->last_seq = 0;
+    r->last_scan_us = 0;
     r->nshelves = 0;
 }
 
@@ -431,7 +510,7 @@ static int pop_reader_open(pop_reader *r) {
     return 0;
 }
 
-static int pop_reader_poll(pop_reader *r) {
+static int pop_reader_poll(pop_reader *r, uint64_t now_us) {
     int held = lock_is_held(r->lock_path);
     if (!held) {
         int had = r->map != NULL || r->nshelves > 0;
@@ -444,6 +523,10 @@ static int pop_reader_poll(pop_reader *r) {
         pop_reader_close(r);
     }
     if (!r->map && pop_reader_open(r) < 0) return 0;
+
+    /* Debounce repeated popup scans while scrolling a menu (100 ms), while
+     * keeping initial open (last_seq == 0) and close (above) instant (0 ms). */
+    if (r->last_seq != 0 && (now_us - r->last_scan_us) < 100000ULL) return 0;
 
     uint32_t seq = tg_popup_begin(r->map);
     if (!seq || seq == r->last_seq) return 0;
@@ -466,6 +549,7 @@ static int pop_reader_poll(pop_reader *r) {
         if (tg_popup_end(hd, seq)) {
             __atomic_store_n(&g_last_mask_us, (uint32_t)dt, __ATOMIC_RELAXED);
             r->last_seq = seq;
+            r->last_scan_us = now_us;
             r->nshelves = n;
             if (n > 0) memcpy(r->shelves, tmp, (size_t)n * sizeof tmp[0]);
             return 1;
@@ -512,6 +596,10 @@ static int ew_ui_load(void) {
     S(text_opacity, "ViewsText_OnGetOpacity");
     S(vmt_bg, "__vmt_DuBackgroundBackgroundLayer");
     S(vmt_text, "__vmt_ViewsText");
+    S(vmt_menu_item, "__vmt_DuThemedControlsMenuItem");
+    S(vmt_vlist, "__vmt_CoreVerticalList");
+    S(vmt_border, "__vmt_ViewsBorder");
+    S(vmt_frame, "__vmt_ViewsFrame");
     if (!S(get_bounds, "CoreRectView_OnGetBounds") &&
         !S(get_bounds, "CoreRectView__OnGetBounds") &&
         !S(get_bounds, "CoreView__GetExtent")) {
@@ -527,8 +615,9 @@ static int ew_ui_load(void) {
     if (!g_u_ok) {
         TG_LOG(H, TG_INFO, "EW bounds getter unavailable; using popup/overlay pixel shelves only");
     } else {
-        TG_LOG(H, TG_INFO, "EW shelf filter ready (%d DJI panel classes, in-panel ViewsText=%s)",
-               U.npanels, U.vmt_text ? "yes" : "no");
+        TG_LOG(H, TG_INFO, "EW shelf filter ready (%d DJI panel classes, MenuItem=%s, VList=%s, Border=%s)",
+               U.npanels, U.vmt_menu_item ? "yes" : "no",
+               U.vmt_vlist ? "yes" : "no", (U.vmt_border || U.vmt_frame) ? "yes" : "no");
     }
     return g_u_ok;
 }
@@ -552,31 +641,40 @@ static int ew_is_dji_panel(void *obj) {
     return 0;
 }
 
-/* Breadth-first CoreRoot scan. Emits shelves ONLY for verified DJI menus,
- * dialogs, toasts, capsules, and float windows — plus visible ViewsText leaves
- * inside those active panels. Transparent layout CoreGroups and empty OSD text
- * placeholders in open sky are completely excluded. */
-static void ew_walk_bfs(void *root, snow_shelf_rect *out, int *nout) {
+/* Breadth-first CoreRoot scan. Emits shelves ONLY for verified visible DJI menus,
+ * cards, dialogs, toasts, and float windows (checked against the clean framebuffer),
+ * plus visible DuThemedControlsMenuItem rows and ViewsText leaves clipped inside
+ * those verified panels. Transparent layout containers in open sky are excluded. */
+static void ew_walk_bfs(void *root, const uint32_t *fb, snow_shelf_rect *out, int *nout) {
     struct {
         void *grp;
         int ox, oy, depth;
+        int px0, py0, px1, py1;
         uint8_t in_panel;
-    } q[256];
+        uint8_t in_item;
+        uint8_t in_vlist;
+    } q[320];
     int head = 0, tail = 0, nodes = 0;
-    q[tail++] = (typeof(q[0])){ root, 0, 0, 0, 0 };
+    q[tail++] = (typeof(q[0])){ root, 0, 0, 0, 0, 0, TG_SCREEN_W, TG_SCREEN_H, 0, 0, 0 };
 
-    while (head < tail && nodes < 512 && *nout < SNOW_MAX_SHELVES) {
+    while (head < tail && nodes < 768 && *nout < SNOW_MAX_SHELVES) {
         void *group = q[head].grp;
         int ox = q[head].ox;
         int oy = q[head].oy;
         int depth = q[head].depth;
+        int px0 = q[head].px0;
+        int py0 = q[head].py0;
+        int px1 = q[head].px1;
+        int py1 = q[head].py1;
         uint8_t in_panel = q[head].in_panel;
+        uint8_t in_item = q[head].in_item;
+        uint8_t in_vlist = q[head].in_vlist;
         head++;
 
         int n = U.count_views(group);
         if (n <= 0 || n > 256) continue;
 
-        for (int i = 0; i < n && nodes < 512 && *nout < SNOW_MAX_SHELVES; i++) {
+        for (int i = 0; i < n && nodes < 768 && *nout < SNOW_MAX_SHELVES; i++) {
             void *v = U.view_at(group, i);
             if (!v) continue;
             void *vmt = vmt_of(v);
@@ -584,13 +682,16 @@ static void ew_walk_bfs(void *root, snow_shelf_rect *out, int *nout) {
 
             nodes++;
             int is_grp = ew_is_a(v, U.vmt_group);
-            int is_txt = in_panel && ew_is_a(v, U.vmt_text);
-            if (!is_grp && !is_txt) continue;
+            int is_txt = in_panel && !in_item && ew_is_a(v, U.vmt_text);
+            int is_focus = in_panel && !is_grp && !is_txt &&
+                           ((U.vmt_border && ew_is_a(v, U.vmt_border)) ||
+                            (U.vmt_frame && ew_is_a(v, U.vmt_frame)));
+            if (!is_grp && !is_txt && !is_focus) continue;
 
             if (is_grp) {
                 if (!U.get_visible(v)) continue;
                 if (U.get_opacity && U.get_opacity(v) < 24) continue;
-            } else {
+            } else if (is_txt) {
                 if (!U.text_visible || !U.text_visible(v)) continue;
                 if (U.text_opacity && U.text_opacity(v) < 24) continue;
             }
@@ -606,63 +707,103 @@ static void ew_walk_bfs(void *root, snow_shelf_rect *out, int *nout) {
             int sy1 = oy + r.y2;
             if (sx1 <= 0 || sy1 <= 0 || sx0 >= TG_SCREEN_W || sy0 >= TG_SCREEN_H) continue;
 
-            int is_panel = is_grp && !(w >= 1780 && h >= 940) && w >= 64 && h >= 28 &&
-                           sy0 >= 16 && sy0 < TG_SCREEN_H - 16 && ew_is_dji_panel(v);
+            int is_panel_cand = is_grp && !(w >= 1780 && h >= 940) && w >= 64 && h >= 28 &&
+                                sy0 >= 16 && sy0 < TG_SCREEN_H - 16 && ew_is_dji_panel(v);
+            int is_vlist = in_panel && is_grp && U.vmt_vlist && ew_is_a(v, U.vmt_vlist);
+            int is_menu_item = in_panel && !in_item && is_grp && !is_vlist &&
+                               w >= 64 && w <= 1680 && h >= 28 && h <= 240 &&
+                               (in_vlist || (U.vmt_menu_item && ew_is_a(v, U.vmt_menu_item)));
+            int emit_focus = is_focus && w >= 64 && w <= 1680 && h >= 32 && h <= 240 &&
+                             sy0 >= py0 + 10 && sy0 <= py1 - 24;
             int emit_text = is_txt && w >= 48 && w <= 1680 && h >= 18 && h <= 88 &&
-                            sy0 >= 28 && sy0 < TG_SCREEN_H - 16;
+                            sy0 >= py0 + 18 && sy0 <= py1 - 18;
 
-            if (is_panel || emit_text) {
+            uint8_t child_in_panel = in_panel;
+            uint8_t child_in_item = in_item;
+            uint8_t child_in_vlist = is_vlist ? 1u : 0u;
+            int cpx0 = px0, cpy0 = py0, cpx1 = px1, cpy1 = py1;
+
+            if (is_panel_cand) {
                 int cx0 = sx0 < 0 ? 0 : sx0;
                 int cx1 = sx1 > TG_SCREEN_W ? TG_SCREEN_W : sx1;
                 snow_shelf_rect cand;
                 cand.x0 = (int16_t)(cx0 / SNOW_GRID_SCALE);
                 cand.x1 = (int16_t)(cx1 / SNOW_GRID_SCALE);
                 cand.y = (int16_t)(sy0 / SNOW_GRID_SCALE);
-                cand.kind = emit_text ? SNOW_SHELF_TEXT : SNOW_SHELF_WINDOW;
+                cand.kind = SNOW_SHELF_WINDOW;
                 cand.pad = 0;
-                if (cand.x1 - cand.x0 >= 14) {
+                if (cand.x1 - cand.x0 >= 14 && shelf_has_visible_edge(fb, &cand)) {
+                    snow_mask_merge(out, nout, SNOW_MAX_SHELVES, &cand, 1);
+                    child_in_panel = 1;
+                    child_in_item = 0;
+                    child_in_vlist = 0;
+                    cpx0 = cx0;
+                    cpy0 = sy0;
+                    cpx1 = cx1;
+                    cpy1 = sy1 > TG_SCREEN_H ? TG_SCREEN_H : sy1;
+                }
+            } else if (is_menu_item) {
+                if (sy0 >= py0 + 14 && sy0 <= py1 - 24) {
+                    int cx0 = sx0 + 10;
+                    int cx1 = sx1 - 10;
+                    if (cx0 < px0 + 8) cx0 = px0 + 8;
+                    if (cx1 > px1 - 8) cx1 = px1 - 8;
+                    if (cx0 < 0) cx0 = 0;
+                    if (cx1 > TG_SCREEN_W) cx1 = TG_SCREEN_W;
+                    snow_shelf_rect cand;
+                    cand.x0 = (int16_t)(cx0 / SNOW_GRID_SCALE);
+                    cand.x1 = (int16_t)(cx1 / SNOW_GRID_SCALE);
+                    cand.y = (int16_t)(sy0 / SNOW_GRID_SCALE);
+                    cand.kind = SNOW_SHELF_TEXT;
+                    cand.pad = 0;
+                    if (cand.x1 - cand.x0 >= 16) {
+                        snow_mask_merge(out, nout, SNOW_MAX_SHELVES, &cand, 1);
+                    }
+                }
+                child_in_item = 1;
+            } else if (emit_focus) {
+                int cx0 = sx0 + 4;
+                int cx1 = sx1 - 4;
+                if (cx0 < px0 + 4) cx0 = px0 + 4;
+                if (cx1 > px1 - 4) cx1 = px1 - 4;
+                if (cx0 < 0) cx0 = 0;
+                if (cx1 > TG_SCREEN_W) cx1 = TG_SCREEN_W;
+                snow_shelf_rect cand;
+                cand.x0 = (int16_t)(cx0 / SNOW_GRID_SCALE);
+                cand.x1 = (int16_t)(cx1 / SNOW_GRID_SCALE);
+                cand.y = (int16_t)(sy0 / SNOW_GRID_SCALE);
+                cand.kind = SNOW_SHELF_TEXT;
+                cand.pad = 0;
+                if (cand.x1 - cand.x0 >= 16 && shelf_has_visible_edge(fb, &cand)) {
+                    snow_mask_merge(out, nout, SNOW_MAX_SHELVES, &cand, 1);
+                }
+            } else if (emit_text) {
+                int cx0 = sx0 < px0 ? px0 : sx0;
+                int cx1 = sx1 > px1 ? px1 : sx1;
+                if (cx0 < 0) cx0 = 0;
+                if (cx1 > TG_SCREEN_W) cx1 = TG_SCREEN_W;
+                snow_shelf_rect cand;
+                cand.x0 = (int16_t)(cx0 / SNOW_GRID_SCALE);
+                cand.x1 = (int16_t)(cx1 / SNOW_GRID_SCALE);
+                cand.y = (int16_t)(sy0 / SNOW_GRID_SCALE);
+                cand.kind = SNOW_SHELF_TEXT;
+                cand.pad = 0;
+                if (cand.x1 - cand.x0 >= 14 && shelf_has_visible_edge(fb, &cand)) {
                     snow_mask_merge(out, nout, SNOW_MAX_SHELVES, &cand, 1);
                 }
             }
 
-            if (is_grp && depth < 7 && tail < 256) {
-                q[tail++] = (typeof(q[0])){ v, sx0, sy0, depth + 1, (uint8_t)(in_panel || is_panel) };
+            if (is_grp && depth < 9 && tail < 320) {
+                q[tail++] = (typeof(q[0])){
+                    v, sx0, sy0, depth + 1, cpx0, cpy0, cpx1, cpy1,
+                    child_in_panel, child_in_item, child_in_vlist
+                };
             }
         }
     }
 }
 
-/* ---- UI thread 20 fps tick (ZERO EW invalidation!) ------------------------ */
-
-static void refresh_front_fb(unsigned long cur_frames) {
-    if (g_nfbs == 0 && discover_fbs() == 0) return;
-    if (!g_fb_flip_pending && cur_frames == g_last_fb_frames && g_front_fb) return;
-
-    /* Ensure our own snow isn't skewing the hash check. */
-    snow_patch_restore(&g_patch);
-
-    int matched = -1;
-    if (g_fb_flip_pending) {
-        for (int i = 0; i < g_nfbs; i++) {
-            if (fb_sample_hash(g_fbs[i]) != g_pre_hash[i]) {
-                matched = i;
-                break;
-            }
-        }
-    }
-    if (matched >= 0) {
-        g_front_fb = g_fbs[matched];
-    } else if (g_nfbs == 2 && g_front_fb && cur_frames > g_last_fb_frames &&
-               ((cur_frames - g_last_fb_frames) & 1UL) != 0UL) {
-        /* Fallback for tiny dirty rects that missed our 64-point hash:
-         * gfx0 alternates between its 2 dmabufs on odd frame-count deltas. */
-        uint32_t *other = (g_front_fb == g_fbs[0]) ? g_fbs[1] : g_fbs[0];
-        if (!fb_is_blank(other)) g_front_fb = other;
-    }
-
-    g_fb_flip_pending = 0;
-    g_last_fb_frames = cur_frames;
-}
+/* ---- UI thread 30 fps tick (ZERO EW invalidation!) ------------------------ */
 
 static void ui_step(void *arg) {
     (void)arg;
@@ -698,20 +839,14 @@ static void ui_step(void *arg) {
 
     int ew_ready = ew_ui_load() > 0;
     g_ui_ticks++;
-    int rescan_ew = (g_ui_ticks == 1u) || ((g_ui_ticks % 6u) == 0u && cur_frames != g_last_ui_frames);
+    int rescan_ew = (g_ui_ticks == 1u) || ((g_ui_ticks % 3u) == 0u && cur_frames != g_last_ui_frames);
     if (rescan_ew && ew_ready) {
         uint64_t te0 = mono_us();
         /* Verify candidate EW shelves against the clean (un-stamped) framebuffer. */
         snow_patch_restore(&g_patch);
         g_last_ui_frames = cur_frames;
-        snow_shelf_rect raw_ew[SNOW_MAX_SHELVES];
-        int nraw = 0;
-        ew_walk_bfs(root, raw_ew, &nraw);
         g_ew_nshelves = 0;
-        for (int i = 0; i < nraw && g_ew_nshelves < SNOW_MAX_SHELVES; i++) {
-            if (!shelf_has_visible_edge(fb, &raw_ew[i])) continue;
-            g_ew_shelves[g_ew_nshelves++] = raw_ew[i];
-        }
+        ew_walk_bfs(root, fb, g_ew_shelves, &g_ew_nshelves);
         g_perf.sum_ew_us += mono_us() - te0;
         g_perf.ew_runs++;
     }
@@ -741,6 +876,13 @@ static void ui_step(void *arg) {
         snow_sim_shake(&g_sim);
     }
 
+    if (cfg.head_tracking) {
+        uint32_t iw = __atomic_load_n(&g_imu_word, __ATOMIC_ACQUIRE);
+        snow_sim_set_imu(&g_sim, snow_imu_unpack_wind(iw), snow_imu_unpack_pitch(iw));
+    } else {
+        snow_sim_set_imu(&g_sim, 0, SNOW_IMU_PITCH_NEUTRAL);
+    }
+
     uint64_t ts0 = mono_us();
     snow_sim_step(&g_sim);
     uint64_t sim_us = mono_us() - ts0;
@@ -762,15 +904,19 @@ static void ui_step(void *arg) {
         uint32_t fps_x10 = span_ms > 0 ? (uint32_t)((g_perf.frames * 10000ULL) / span_ms) : 0u;
         uint32_t f = g_perf.frames;
         uint32_t avg_ew = g_perf.ew_runs > 0 ? (uint32_t)(g_perf.sum_ew_us / g_perf.ew_runs) : 0u;
+        uint32_t iw_log = __atomic_load_n(&g_imu_word, __ATOMIC_RELAXED);
         TG_LOG(H, TG_INFO,
-               "perf fps=%u.%u ui_us=%u (sim=%u patch=%u ew=%u) px=%u ew_redraws=%u mask_us=%u shelves=%d(ew=%d ext=%d)",
+               "perf fps=%u.%u ui_us=%u (sim=%u patch=%u ew=%u) px=%u ew_redraws=%u mask_us=%u shelves=%d(ew=%d ext=%d) theme=%u imu=%d(pkt=%u w=%d p=%d)",
                fps_x10 / 10u, fps_x10 % 10u,
                (uint32_t)(g_perf.sum_ui_us / f),
                (uint32_t)(g_perf.sum_sim_us / f),
                (uint32_t)(g_perf.sum_patch_us / f),
                avg_ew, (uint32_t)(g_perf.sum_px / f), g_perf.ew_redraws,
                __atomic_load_n(&g_last_mask_us, __ATOMIC_RELAXED),
-               (int)g_sim.shelf_count, g_ew_nshelves, ext_count);
+               (int)g_sim.shelf_count, g_ew_nshelves, ext_count,
+               (unsigned)cfg.theme, __atomic_load_n(&g_imu_connected, __ATOMIC_RELAXED),
+               __atomic_load_n(&g_imu_samples, __ATOMIC_RELAXED),
+               (int)snow_imu_unpack_wind(iw_log), (int)snow_imu_unpack_pitch(iw_log));
         memset(&g_perf, 0, sizeof g_perf);
         g_perf.win_start_us = t_end;
     }
@@ -778,13 +924,101 @@ static void ui_step(void *arg) {
     __atomic_store_n(&g_ui_pending, 0, __ATOMIC_RELEASE);
 }
 
-/* ---- Pacing & control/mask worker thread (20 fps, 0 disk writes) ---------- */
+/* ---- Pacing, IMU hub & control/mask worker thread (30 fps, 0 disk writes) -- */
+
+static void ctl_drain(int *ctl_fd, uint32_t *last_req_id, int *ctl_errs) {
+    if (*ctl_fd < 0) return;
+    for (int b = 0; b < 16; b++) {
+        snow_ctl_pkt pkt;
+        ssize_t r = recv(*ctl_fd, &pkt, sizeof pkt, 0);
+        if (r < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+            if (++(*ctl_errs) >= 8) {
+                TG_LOG(H, TG_WARN, "ctl socket closed after errors: %s", strerror(errno));
+                close(*ctl_fd);
+                *ctl_fd = -1;
+            }
+            break;
+        }
+        *ctl_errs = 0;
+        if (r == (ssize_t)sizeof pkt && pkt.magic == TG_SNOW_CTL_MAGIC &&
+            pkt.req_id != 0 && pkt.req_id != *last_req_id &&
+            pkt.cmd == SNOW_CMD_SHAKE) {
+            *last_req_id = pkt.req_id;
+            __atomic_store_n(&g_shake_pending, 1, __ATOMIC_RELEASE);
+        }
+    }
+}
+
+static void hub_schedule_retry(uint64_t now_us, uint64_t *next_try_us, uint64_t *backoff_us) {
+    *next_try_us = now_us + *backoff_us;
+    if (*backoff_us < 8000000ULL) {
+        *backoff_us *= 2ULL;
+        if (*backoff_us > 8000000ULL) *backoff_us = 8000000ULL;
+    }
+}
+
+static void hub_disconnect(int *hub_fd, snow_imu_state *imu, uint64_t now_us,
+                           uint64_t *next_try_us, uint64_t *backoff_us, int *err_logged) {
+    if (*hub_fd >= 0) {
+        tg_hub_close(*hub_fd);
+        *hub_fd = -1;
+    }
+    __atomic_store_n(&g_imu_connected, 0, __ATOMIC_RELEASE);
+    snow_imu_reset_stream(imu);
+    if (!*err_logged) {
+        *err_logged = 1;
+        TG_LOG(H, TG_INFO, "head tracking paused: core.hub IMU disconnected; continuing silently");
+    }
+    hub_schedule_retry(now_us, next_try_us, backoff_us);
+}
+
+static int hub_try_connect(snow_imu_state *imu, uint64_t now_us,
+                           uint64_t *next_try_us, uint64_t *backoff_us, int *err_logged) {
+    tg_hub_welcome w;
+    int st = TG_HUB_OK;
+    int fd = tg_hub_open("snow", &w, &st);
+    if (fd < 0) {
+        if (!*err_logged) {
+            *err_logged = 1;
+            TG_LOG(H, TG_INFO, "head tracking unavailable (%s); continuing normally",
+                   tg_hub_strerror(st));
+        }
+        hub_schedule_retry(now_us, next_try_us, backoff_us);
+        return -1;
+    }
+    if (!(w.topics & (1u << TG_HUB_TOPIC_IMU))) {
+        tg_hub_close(fd);
+        if (!*err_logged) {
+            *err_logged = 1;
+            TG_LOG(H, TG_INFO, "head tracking unavailable (no IMU topic); continuing normally");
+        }
+        hub_schedule_retry(now_us, next_try_us, backoff_us);
+        return -1;
+    }
+    int sub_st = tg_hub_subscribe(fd, TG_HUB_TOPIC_IMU);
+    if (sub_st != TG_HUB_OK) {
+        tg_hub_close(fd);
+        if (!*err_logged) {
+            *err_logged = 1;
+            TG_LOG(H, TG_INFO, "head tracking subscribe failed (%s); continuing normally",
+                   tg_hub_strerror(sub_st));
+        }
+        hub_schedule_retry(now_us, next_try_us, backoff_us);
+        return -1;
+    }
+    *backoff_us = 1000000ULL;
+    *err_logged = 0;
+    snow_imu_reset_stream(imu);
+    __atomic_store_n(&g_imu_connected, 1, __ATOMIC_RELEASE);
+    TG_LOG(H, TG_INFO, "head tracking connected (core.hub IMU)");
+    return fd;
+}
 
 static void *worker(void *arg) {
     (void)arg;
-    const long frame_ns = 1000000000L / (TG_SNOW_FPS > 0 ? TG_SNOW_FPS : 20);
-    const struct timespec ts_active = { 0, frame_ns };
-    const struct timespec ts_idle   = { 0, 200 * 1000 * 1000L };
+    const uint64_t frame_us = 1000000ULL / (uint64_t)(TG_SNOW_FPS > 0 ? TG_SNOW_FPS : 20);
+    const struct timespec ts_idle = { 0, 200 * 1000 * 1000L };
 
     int ctl_fd = ctl_open();
     if (ctl_fd < 0) {
@@ -792,6 +1026,13 @@ static void *worker(void *arg) {
     }
     uint32_t last_req_id = 0;
     int ctl_errs = 0;
+
+    int hub_fd = -1;
+    snow_imu_state imu;
+    snow_imu_init(&imu);
+    uint64_t next_hub_try_us = 0;
+    uint64_t hub_backoff_us = 1000000ULL;
+    int hub_err_logged = 0;
 
     pop_reader pop = { .fd = -1 };
     pop_reader ovl = { .fd = -1 };
@@ -802,41 +1043,146 @@ static void *worker(void *arg) {
 
     int post_errs = 0;
     int was_active = 0;
+    uint64_t next_tick_us = 0;
 
     for (;;) {
         snow_cfg cfg = unpack_cfg(__atomic_load_n(&g_cfg_word, __ATOMIC_ACQUIRE));
         int hidden = g_disp && g_disp->gui_hidden && g_disp->gui_hidden();
         int running = cfg.enabled && !hidden && __atomic_load_n(&g_root, __ATOMIC_ACQUIRE) != NULL;
+        uint64_t now_us = mono_us();
 
-        nanosleep(running ? &ts_active : &ts_idle, NULL);
+        /* Manage optional core.hub IMU subscription (only held when running + enabled). */
+        if (running && cfg.head_tracking) {
+            if (hub_fd < 0 && now_us >= next_hub_try_us) {
+                hub_fd = hub_try_connect(&imu, now_us, &next_hub_try_us,
+                                         &hub_backoff_us, &hub_err_logged);
+                now_us = mono_us();
+            }
+        } else {
+            if (hub_fd >= 0) {
+                tg_hub_close(hub_fd);
+                hub_fd = -1;
+                __atomic_store_n(&g_imu_connected, 0, __ATOMIC_RELEASE);
+            }
+            snow_imu_init(&imu);
+            hub_backoff_us = 1000000ULL;
+            hub_err_logged = 0;
+            next_hub_try_us = 0;
+            __atomic_store_n(&g_imu_word, snow_imu_pack(0, SNOW_IMU_PITCH_NEUTRAL), __ATOMIC_RELEASE);
+        }
 
-        /* Poll abstract-namespace control socket (Shake / Clear snow). */
-        if (ctl_fd >= 0) {
-            for (int b = 0; b < 16; b++) {
-                snow_ctl_pkt pkt;
-                ssize_t r = recv(ctl_fd, &pkt, sizeof pkt, 0);
-                if (r < 0) {
-                    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-                    if (++ctl_errs >= 8) {
-                        TG_LOG(H, TG_WARN, "ctl socket closed after errors: %s", strerror(errno));
-                        close(ctl_fd);
-                        ctl_fd = -1;
+        if (running) {
+            if (next_tick_us == 0) next_tick_us = now_us + frame_us;
+            while (now_us < next_tick_us) {
+                struct pollfd pfds[2];
+                nfds_t npfds = 0;
+                int ctl_idx = -1, hub_idx = -1;
+                if (ctl_fd >= 0) {
+                    ctl_idx = (int)npfds;
+                    pfds[npfds].fd = ctl_fd;
+                    pfds[npfds].events = POLLIN;
+                    pfds[npfds].revents = 0;
+                    npfds++;
+                }
+                if (hub_fd >= 0) {
+                    hub_idx = (int)npfds;
+                    pfds[npfds].fd = hub_fd;
+                    pfds[npfds].events = POLLIN;
+                    pfds[npfds].revents = 0;
+                    npfds++;
+                }
+                uint64_t rem_us = next_tick_us - now_us;
+                if (rem_us > frame_us) rem_us = frame_us;
+                struct timespec wait_ts;
+                wait_ts.tv_sec = (time_t)(rem_us / 1000000ULL);
+                wait_ts.tv_nsec = (long)((rem_us % 1000000ULL) * 1000ULL);
+                if (npfds > 0) {
+                    int pr = ppoll(pfds, npfds, &wait_ts, NULL);
+                    now_us = mono_us();
+                    if (pr > 0) {
+                        if (ctl_idx >= 0 && (pfds[ctl_idx].revents & POLLIN)) {
+                            ctl_drain(&ctl_fd, &last_req_id, &ctl_errs);
+                        }
+                        if (hub_idx >= 0 && (pfds[hub_idx].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
+                            int drained = 0;
+                            int disconnected = 0;
+                            for (int k = 0; k < 32; k++) {
+                                tg_hub_msg m;
+                                int r = tg_hub_recv(hub_fd, &m, 0);
+                                if (r < 0) {
+                                    disconnected = 1;
+                                    break;
+                                }
+                                if (r == 0) break;
+                                drained++;
+                                if (m.hdr.type == TG_HUB_SAMPLE && m.hdr.topic == TG_HUB_TOPIC_IMU) {
+                                    if (snow_imu_sample(&imu, m.u.imu.w, m.u.imu.x,
+                                                        m.u.imu.y, m.u.imu.z, m.u.imu.t_us)) {
+                                        __atomic_store_n(&g_shake_pending, 1, __ATOMIC_RELEASE);
+                                        TG_LOG(H, TG_INFO, "head shake avalanche triggered (shakes=%u)", imu.shake_count);
+                                    }
+                                } else if (m.hdr.type == TG_HUB_EVENT) {
+                                    snow_imu_reset_stream(&imu);
+                                }
+                            }
+                            if (disconnected || (!drained && (pfds[hub_idx].revents & (POLLHUP | POLLERR | POLLNVAL)))) {
+                                hub_disconnect(&hub_fd, &imu, now_us,
+                                               &next_hub_try_us, &hub_backoff_us, &hub_err_logged);
+                            }
+                        }
+                    } else if (pr < 0 && errno != EINTR) {
+                        break;
                     }
-                    break;
+                } else {
+                    nanosleep(&wait_ts, NULL);
+                    now_us = mono_us();
                 }
-                ctl_errs = 0;
-                if (r == (ssize_t)sizeof pkt && pkt.magic == TG_SNOW_CTL_MAGIC &&
-                    pkt.req_id != 0 && pkt.req_id != last_req_id &&
-                    pkt.cmd == SNOW_CMD_SHAKE) {
-                    last_req_id = pkt.req_id;
-                    __atomic_store_n(&g_shake_pending, 1, __ATOMIC_RELEASE);
+            }
+            next_tick_us += frame_us;
+            if (next_tick_us + frame_us < now_us) next_tick_us = now_us + frame_us;
+
+            if (cfg.head_tracking) {
+                snow_imu_tick_decay(&imu, now_us);
+                __atomic_store_n(&g_imu_samples, imu.sample_count, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_imu_word,
+                                 snow_imu_pack((int16_t)imu.wind_fp, (int16_t)imu.pitch_scale_fp),
+                                 __ATOMIC_RELEASE);
+            }
+        } else {
+            next_tick_us = 0;
+            __atomic_store_n(&g_imu_samples, 0u, __ATOMIC_RELAXED);
+            if (ctl_fd >= 0) {
+                struct pollfd p = { .fd = ctl_fd, .events = POLLIN, .revents = 0 };
+                if (poll(&p, 1, 200) > 0 && (p.revents & POLLIN)) {
+                    ctl_drain(&ctl_fd, &last_req_id, &ctl_errs);
                 }
+            } else {
+                nanosleep(&ts_idle, NULL);
+            }
+        }
+
+        if (!running && !was_active) continue;
+
+        /* Post the 30 fps UI tick FIRST right on the deadline so popup mask scans
+         * run in the inter-frame slack and NEVER introduce frame pacing jitter. */
+        if (!__atomic_load_n(&g_ui_pending, __ATOMIC_ACQUIRE) && g_disp && g_disp->ui_post) {
+            __atomic_store_n(&g_ui_pending, 1, __ATOMIC_RELEASE);
+            if (g_disp->ui_post(ui_step, NULL) < 0) {
+                __atomic_store_n(&g_ui_pending, 0, __ATOMIC_RELEASE);
+                if (++post_errs == 10) {
+                    TG_LOG(H, TG_WARN, "ui_post queue busy; backing off");
+                }
+                if (post_errs >= 10) nanosleep(&ts_idle, NULL);
+            } else {
+                post_errs = 0;
+                was_active = running;
             }
         }
 
         if (running) {
-            int p_chg = pop_reader_poll(&pop);
-            int o_chg = pop_reader_poll(&ovl);
+            uint64_t scan_now = mono_us();
+            int p_chg = pop_reader_poll(&pop, scan_now);
+            int o_chg = pop_reader_poll(&ovl, scan_now);
             if (p_chg || o_chg) {
                 snow_shelf_rect combined[SNOW_MAX_SHELVES];
                 int ncomb = 0;
@@ -855,22 +1201,6 @@ static void *worker(void *arg) {
             g_ext_nshelves = 0;
             g_ext_epoch++;
             pthread_mutex_unlock(&g_ext_mu);
-        }
-
-        if (!running && !was_active) continue;
-
-        if (!__atomic_load_n(&g_ui_pending, __ATOMIC_ACQUIRE) && g_disp && g_disp->ui_post) {
-            __atomic_store_n(&g_ui_pending, 1, __ATOMIC_RELEASE);
-            if (g_disp->ui_post(ui_step, NULL) < 0) {
-                __atomic_store_n(&g_ui_pending, 0, __ATOMIC_RELEASE);
-                if (++post_errs == 10) {
-                    TG_LOG(H, TG_WARN, "ui_post queue busy; backing off");
-                }
-                if (post_errs >= 10) nanosleep(&ts_idle, NULL);
-            } else {
-                post_errs = 0;
-                was_active = running;
-            }
         }
     }
 
@@ -903,7 +1233,7 @@ __attribute__((visibility("default"))) int tg_mod_init(const tg_host *host) {
     }
 
     snow_cfg c = unpack_cfg(__atomic_load_n(&g_cfg_word, __ATOMIC_ACQUIRE));
-    TG_LOG(H, TG_INFO, "ready (enabled=%u density=%u wind=%u accum=%u)",
-           c.enabled, c.density, c.wind, c.accumulation);
+    TG_LOG(H, TG_INFO, "ready (enabled=%u density=%u wind=%u accum=%u theme=%u head_tracking=%u)",
+           c.enabled, c.density, c.wind, c.accumulation, c.theme, c.head_tracking);
     return 0;
 }

@@ -20,7 +20,7 @@ jobs:
         run: |
           cc -O2 -Wall -Wextra -Werror -std=gnu11 \
             -o /tmp/snow_driver \
-            test/snow_driver.c snow_sim.c snow_mask.c snow_render.c snow_patch.c
+            test/snow_driver.c snow_sim.c snow_mask.c snow_render.c snow_patch.c snow_imu.c -lm
           /tmp/snow_driver
       - name: Compile and run host C tests under ASan + UBSan (TG_ASAN=1)
         env:
@@ -29,7 +29,7 @@ jobs:
           cc -fsanitize=address,undefined -fno-sanitize-recover=all \
             -O2 -Wall -Wextra -Werror -std=gnu11 \
             -o /tmp/snow_driver_asan \
-            test/snow_driver.c snow_sim.c snow_mask.c snow_render.c snow_patch.c
+            test/snow_driver.c snow_sim.c snow_mask.c snow_render.c snow_patch.c snow_imu.c -lm
           /tmp/snow_driver_asan
 
   build:

@@ -31,18 +31,23 @@ before(() => {
     resolve(MOD, "snow_mask.c"),
     resolve(MOD, "snow_render.c"),
     resolve(MOD, "snow_patch.c"),
+    resolve(MOD, "snow_imu.c"),
+    "-lm",
   ]);
 });
 
 after(() => rmSync(TMP, { recursive: true, force: true }));
 
-test("snow physics, accumulation, window-close avalanche, mask, sparse render, and stress", () => {
+test("snow physics, accumulation, window-close avalanche, mask, sparse render, Xmas sprites, IMU, menu scroll, and stress", () => {
   const out = execFileSync(BIN, { encoding: "utf8" }).trim().split("\n");
-  assert.equal(out.length, 6);
+  assert.equal(out.length, 9);
   assert.match(out[0], /^PASS falling_and_parallax$/);
   assert.match(out[1], /^PASS accumulation_smoothness_and_caps/);
   assert.match(out[2], /^PASS window_close_avalanche_and_reland/);
   assert.match(out[3], /^PASS move_shrink_and_shake$/);
   assert.match(out[4], /^PASS mask_bgra_and_renderer_no_ghosts/);
   assert.match(out[5], /^PASS stress_bounds_and_protocol/);
+  assert.match(out[6], /^PASS xmas_sprites_and_patch_restore/);
+  assert.match(out[7], /^PASS imu_head_tracking_and_shake_cooldown/);
+  assert.match(out[8], /^PASS menu_scroll_shift_and_rapid_shake/);
 });

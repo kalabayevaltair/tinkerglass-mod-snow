@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "snow_sim.h"
+#include "snow_sprites.h"
 
 #include <string.h>
 
@@ -19,8 +20,14 @@
 #define SNOW_EDGE_CAP0_Q       8
 #define SNOW_EDGE_CAP1_Q       16
 /* Shelf matching tolerances (grid cells). */
-#define SNOW_MATCH_DY_MAX      2
-#define SNOW_MATCH_DX_MAX      16
+#define SNOW_MATCH_DY_MAX             2
+#define SNOW_MATCH_DX_MAX             16
+#define SNOW_SCROLL_DY_MAX            110  /* up to 220 px menu scroll / focus shift */
+#define SNOW_SCROLL_DX_MAX            28
+#define SNOW_SCROLL_DW_MAX            28
+#define SNOW_SCROLL_REVERSAL_TICKS    22u  /* ~0.73 s at 30 fps */
+#define SNOW_SCROLL_SHAKE_ENERGY      120
+#define SNOW_SCROLL_COOLDOWN_TICKS    45u  /* 1.5 s cooldown between scroll shakes */
 
 /* Quarter-wave sine table: round(256 * sin(i * pi / 128)) for i = 0..64. */
 static const int16_t g_sin_q[65] = {
@@ -101,15 +108,15 @@ static void spawn_ambient(snow_sim *sim, snow_flake *f, int anywhere_y) {
 
     int16_t vy;
     uint8_t mass_q;
-    /* Velocities tuned for smooth motion at 18 fps. */
+    /* Velocities tuned for silky-smooth motion at 30 fps. */
     if (layer == 0) {
-        vy = (int16_t)rng_range(sim, 200, 330);   /* 0.78 .. 1.29 cells/tick */
+        vy = (int16_t)rng_range(sim, 140, 230);   /* 0.55 .. 0.90 cells/tick */
         mass_q = 14;
     } else if (layer == 1) {
-        vy = (int16_t)rng_range(sim, 330, 530);   /* 1.29 .. 2.07 cells/tick */
+        vy = (int16_t)rng_range(sim, 230, 365);   /* 0.90 .. 1.43 cells/tick */
         mass_q = 22;
     } else {
-        vy = (int16_t)rng_range(sim, 510, 770);   /* 1.99 .. 3.01 cells/tick */
+        vy = (int16_t)rng_range(sim, 350, 520);   /* 1.37 .. 2.03 cells/tick */
         mass_q = 32;
     }
 
@@ -121,9 +128,14 @@ static void spawn_ambient(snow_sim *sim, snow_flake *f, int anywhere_y) {
     f->kind = SNOW_FLAKE_AMBIENT;
     f->layer = layer;
     f->phase = (uint8_t)(r >> 8);
-    f->phase_step = (uint8_t)rng_range(sim, 2, 5);
+    f->phase_step = (uint8_t)rng_range(sim, 1, 3);
     f->mass_q = mass_q;
     f->age = 0;
+    if (sim->cfg.theme == SNOW_THEME_XMAS && layer >= 1u && ((r >> 16) % 100u) < 20u) {
+        f->sprite = (uint8_t)(1u + ((r >> 24) % SNOW_SPRITE_COUNT));
+    } else {
+        f->sprite = SNOW_SPRITE_NONE;
+    }
 }
 
 static int alloc_shed_slot(snow_sim *sim) {
@@ -190,18 +202,19 @@ static void shed_span(snow_sim *sim, uint8_t *h, int sx0, int sx1, int shelf_y, 
             int32_t gy = shelf_y - y_off;
             if (gy < 0) gy = 0;
 
-            int32_t vx_spread = shake_boost ? 320 : 170;
+            int32_t vx_spread = shake_boost ? 240 : 120;
             f->x = x * SNOW_FP_ONE + rng_range(sim, -96, 96);
             f->y = gy * SNOW_FP_ONE + rng_range(sim, 0, 192);
             f->vx = (int16_t)(sim->wind_fp / 2 + rng_range(sim, -vx_spread, vx_spread));
-            f->vy = (int16_t)rng_range(sim, shake_boost ? 220 : 120, shake_boost ? 480 : 340);
+            f->vy = (int16_t)rng_range(sim, shake_boost ? 160 : 85, shake_boost ? 340 : 240);
             f->origin_y = (int16_t)shelf_y;
             f->kind = SNOW_FLAKE_SHED;
             f->layer = (uint8_t)(hx >= 16u ? 2u : 1u);
             f->phase = (uint8_t)rng_next(sim);
-            f->phase_step = (uint8_t)rng_range(sim, 4, 8);
+            f->phase_step = (uint8_t)rng_range(sim, 3, 6);
             f->mass_q = (uint8_t)mass_per;
             f->age = 0;
+            f->sprite = SNOW_SPRITE_NONE;
             spawned++;
         }
     }
@@ -329,17 +342,19 @@ static int16_t compute_wind_fp(uint8_t wind_mode, uint32_t tick) {
     int32_t s2 = sin256(a2);
     switch (wind_mode) {
         case SNOW_WIND_CALM:
-            return (int16_t)(s1 / 12);                         /* ~+-0.08 cells/tick */
+            return (int16_t)(s1 / 16);                         /* ~+-0.06 cells/tick */
         case SNOW_WIND_GUSTS:
-            return (int16_t)(180 + (s1 * 5) / 4 + s2 / 2);     /* ~-0.6 .. +2.4 cells/tick */
+            return (int16_t)(130 + s1 + s2 / 3);               /* ~-0.8 .. +1.8 cells/tick */
         default: /* SNOW_WIND_BREEZE */
-            return (int16_t)(110 + s1 / 3 + s2 / 8);           /* ~+0.0 .. +0.85 cells/tick */
+            return (int16_t)(75 + s1 / 4 + s2 / 10);           /* ~-0.05 .. +0.65 cells/tick */
     }
 }
 
 void snow_sim_init(snow_sim *sim, const snow_cfg *cfg, uint32_t seed) {
     memset(sim, 0, sizeof *sim);
     sim->rng = seed ? seed : 0x534E4F57u;
+    sim->imu_wind_fp = 0;
+    sim->imu_pitch_fp = SNOW_FP_ONE;
     if (cfg) {
         sim->cfg = *cfg;
     } else {
@@ -347,6 +362,8 @@ void snow_sim_init(snow_sim *sim, const snow_cfg *cfg, uint32_t seed) {
         sim->cfg.density = SNOW_DENSITY_NORMAL;
         sim->cfg.wind = SNOW_WIND_BREEZE;
         sim->cfg.accumulation = SNOW_ACCUM_HIGH;
+        sim->cfg.theme = SNOW_THEME_SNOW;
+        sim->cfg.head_tracking = 0;
     }
 
     int target = ambient_target(sim->cfg.density);
@@ -356,10 +373,45 @@ void snow_sim_init(snow_sim *sim, const snow_cfg *cfg, uint32_t seed) {
     sim->wind_fp = compute_wind_fp(sim->cfg.wind, 0);
 }
 
+void snow_sim_set_imu(snow_sim *sim, int16_t wind_fp, int16_t pitch_scale_fp) {
+    if (!sim) return;
+    if (wind_fp > 3600) wind_fp = 3600;
+    else if (wind_fp < -3600) wind_fp = -3600;
+    if (pitch_scale_fp < 128 || pitch_scale_fp > 448) pitch_scale_fp = SNOW_FP_ONE;
+    sim->imu_wind_fp = wind_fp;
+    sim->imu_pitch_fp = pitch_scale_fp;
+}
+
 void snow_sim_set_config(snow_sim *sim, const snow_cfg *cfg) {
     if (!sim || !cfg) return;
     uint8_t old_acc = sim->cfg.accumulation;
+    uint8_t old_theme = sim->cfg.theme;
     sim->cfg = *cfg;
+
+    if (!cfg->head_tracking) {
+        sim->imu_wind_fp = 0;
+        sim->imu_pitch_fp = SNOW_FP_ONE;
+    }
+
+    if (cfg->theme != old_theme) {
+        if (cfg->theme == SNOW_THEME_XMAS) {
+            for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
+                snow_flake *f = &sim->flakes[i];
+                if (f->kind == SNOW_FLAKE_AMBIENT && f->layer >= 1u) {
+                    uint32_t r = rng_next(sim);
+                    f->sprite = ((r & 0xFFFFu) % 100u) < 20u
+                        ? (uint8_t)(1u + ((r >> 16) % SNOW_SPRITE_COUNT))
+                        : SNOW_SPRITE_NONE;
+                } else {
+                    f->sprite = SNOW_SPRITE_NONE;
+                }
+            }
+        } else {
+            for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
+                sim->flakes[i].sprite = SNOW_SPRITE_NONE;
+            }
+        }
+    }
 
     if (cfg->accumulation == SNOW_ACCUM_OFF && old_acc != SNOW_ACCUM_OFF) {
         snow_sim_shake(sim);
@@ -426,10 +478,12 @@ void snow_sim_set_shelves(snow_sim *sim, const snow_shelf_rect *rects, int count
         new_matched[i] = -1;
     }
 
-    /* Match existing shelves to stationary/slightly resized new shelves. */
+    /* Pass 1: Match stationary / slightly resized shelves (|dy| <= SNOW_MATCH_DY_MAX).
+     * Requires similar width so a scrolled menu row never swallows a different-width item. */
     for (int o = 0; o < SNOW_MAX_SHELVES; o++) {
         const snow_shelf *os = &sim->shelves[o];
         if (!os->active) continue;
+        int ow = (int)(os->x1 - os->x0);
         int best_j = -1;
         int best_ov = 0;
         for (int j = 0; j < nclean; j++) {
@@ -443,9 +497,14 @@ void snow_sim_set_shelves(snow_sim *sim, const snow_shelf_rect *rects, int count
                 dx1 < -SNOW_MATCH_DX_MAX || dx1 > SNOW_MATCH_DX_MAX) {
                 continue;
             }
+            int nw = (int)(clean[j].x1 - clean[j].x0);
+            int dw = nw - ow;
+            if (dw < 0) dw = -dw;
             int ov0 = os->x0 > clean[j].x0 ? os->x0 : clean[j].x0;
             int ov1 = os->x1 < clean[j].x1 ? os->x1 : clean[j].x1;
             int ov = ov1 - ov0;
+            int max_w = ow > nw ? ow : nw;
+            if (dw > 24 && ov * 5 < max_w * 3) continue;
             if (ov > best_ov) {
                 best_ov = ov;
                 best_j = j;
@@ -457,8 +516,51 @@ void snow_sim_set_shelves(snow_sim *sim, const snow_shelf_rect *rects, int count
         }
     }
 
+    /* Pass 2: Match scrolled/shifted menu item shelves (SNOW_SHELF_TEXT) across Y so
+     * snowdrifts stay attached and slide smoothly with menu rows instead of resetting. */
+    for (int o = 0; o < SNOW_MAX_SHELVES; o++) {
+        const snow_shelf *os = &sim->shelves[o];
+        if (!os->active || old_matched[o] >= 0 || os->kind != SNOW_SHELF_TEXT) continue;
+        int ow = (int)(os->x1 - os->x0);
+        int best_j = -1;
+        int best_cost = 0x7FFFFFFF;
+        for (int j = 0; j < nclean; j++) {
+            if (new_matched[j] >= 0 || clean[j].kind != SNOW_SHELF_TEXT) continue;
+            int dy = clean[j].y - os->y;
+            int ady = dy < 0 ? -dy : dy;
+            if (ady > SNOW_SCROLL_DY_MAX) continue;
+            int dx0 = clean[j].x0 - os->x0;
+            int dx1 = clean[j].x1 - os->x1;
+            int adx0 = dx0 < 0 ? -dx0 : dx0;
+            int adx1 = dx1 < 0 ? -dx1 : dx1;
+            if (adx0 > SNOW_SCROLL_DX_MAX || adx1 > SNOW_SCROLL_DX_MAX) continue;
+            int nw = (int)(clean[j].x1 - clean[j].x0);
+            int dw = nw - ow;
+            int adw = dw < 0 ? -dw : dw;
+            int ov0 = os->x0 > clean[j].x0 ? os->x0 : clean[j].x0;
+            int ov1 = os->x1 < clean[j].x1 ? os->x1 : clean[j].x1;
+            int ov = ov1 - ov0;
+            int max_w = ow > nw ? ow : nw;
+            if (ov <= 0) continue;
+            if (adw > SNOW_SCROLL_DW_MAX && ov * 100 < max_w * 65) continue;
+            int cost = ady * 4 + adx0 + adx1 + adw * 2;
+            if (cost < best_cost) {
+                best_cost = cost;
+                best_j = j;
+            }
+        }
+        if (best_j >= 0) {
+            old_matched[o] = best_j;
+            new_matched[best_j] = o;
+        }
+    }
+
+    int scroll_n = 0;
+    int32_t scroll_sum_dy = 0;
+    int32_t scroll_max_ady = 0;
+
     /* Re-entrant, zero-heap in-place update:
-     * Step 1: Shed every unmatched old shelf and deactivate it. */
+     * Step 1: Shed every unmatched old shelf and deactivate it; shift matched drifts. */
     for (int o = 0; o < SNOW_MAX_SHELVES; o++) {
         snow_shelf *os = &sim->shelves[o];
         if (!os->active) continue;
@@ -467,20 +569,45 @@ void snow_sim_set_shelves(snow_sim *sim, const snow_shelf_rect *rects, int count
             os->active = 0;
             os->max_h_q = 0;
         } else {
-            /* Matched: update bounds, shed any exposed trimmed left/right overhang. */
+            /* Matched: track vertical scroll shift and preserve/shift snowdrift profile. */
             const snow_shelf_rect *nr = &clean[old_matched[o]];
-            if (nr->x0 > os->x0) {
-                shed_span(sim, os->h, os->x0, nr->x0, os->y, 0);
+            int dy = (int)nr->y - (int)os->y;
+            int ady = dy < 0 ? -dy : dy;
+            if (os->kind == SNOW_SHELF_TEXT && ady >= 4) {
+                scroll_n++;
+                scroll_sum_dy += dy;
+                if (ady > scroll_max_ady) scroll_max_ady = ady;
             }
-            if (nr->x1 < os->x1) {
-                shed_span(sim, os->h, nr->x1, os->x1, os->y, 0);
-            }
-            /* Zero any newly expanded columns. */
-            if (nr->x0 < os->x0) {
-                memset(&os->h[nr->x0], 0, (size_t)(os->x0 - nr->x0));
-            }
-            if (nr->x1 > os->x1) {
-                memset(&os->h[os->x1], 0, (size_t)(nr->x1 - os->x1));
+
+            int dx0 = (int)nr->x0 - (int)os->x0;
+            int dx1 = (int)nr->x1 - (int)os->x1;
+            int diff_dx = dx0 - dx1;
+            if (diff_dx < 0) diff_dx = -diff_dx;
+
+            if (dx0 != 0 && ((dx0 > 0 && dx1 > 0) || (dx0 < 0 && dx1 < 0)) && diff_dx <= 4) {
+                /* Shelf translated horizontally together with its menu item: shift h[] intact. */
+                uint8_t shifted[SNOW_GRID_W];
+                memset(shifted, 0, sizeof shifted);
+                for (int x = os->x0; x < os->x1; x++) {
+                    int nx = x + dx0;
+                    if (nx >= nr->x0 && nx < nr->x1) shifted[nx] = os->h[x];
+                }
+                memset(&os->h[os->x0], 0, (size_t)(os->x1 - os->x0));
+                memcpy(&os->h[nr->x0], &shifted[nr->x0], (size_t)(nr->x1 - nr->x0));
+            } else {
+                if (nr->x0 > os->x0) {
+                    shed_span(sim, os->h, os->x0, nr->x0, os->y, 0);
+                }
+                if (nr->x1 < os->x1) {
+                    shed_span(sim, os->h, nr->x1, os->x1, os->y, 0);
+                }
+                /* Zero any newly expanded columns. */
+                if (nr->x0 < os->x0) {
+                    memset(&os->h[nr->x0], 0, (size_t)(os->x0 - nr->x0));
+                }
+                if (nr->x1 > os->x1) {
+                    memset(&os->h[os->x1], 0, (size_t)(nr->x1 - os->x1));
+                }
             }
             os->x0 = nr->x0;
             os->x1 = nr->x1;
@@ -513,6 +640,36 @@ void snow_sim_set_shelves(snow_sim *sim, const snow_shelf_rect *rects, int count
         if (sim->shelves[s].active) active_n++;
     }
     sim->shelf_count = (int16_t)active_n;
+
+    /* Rapid up/down menu scroll shake detector (with cooldown so a single slow
+     * navigation click keeps snowdrifts smoothly attached). */
+    if (scroll_n > 0 && scroll_max_ady >= 6 && scroll_sum_dy != 0) {
+        int8_t dir = scroll_sum_dy > 0 ? 1 : -1;
+        uint32_t dt = sim->tick >= sim->scroll_last_tick ? (sim->tick - sim->scroll_last_tick) : 999u;
+        int32_t add_e = scroll_max_ady;
+        if (add_e < 10) add_e = 10;
+        if (add_e > 65) add_e = 65;
+
+        if (sim->scroll_last_dir != 0 && sim->scroll_last_dir != dir &&
+            dt <= SNOW_SCROLL_REVERSAL_TICKS) {
+            if (sim->scroll_reversals < 255u) sim->scroll_reversals++;
+            add_e += 40;
+        } else if (dt > SNOW_SCROLL_REVERSAL_TICKS) {
+            sim->scroll_reversals = 0;
+        }
+
+        sim->scroll_energy += add_e;
+        sim->scroll_last_dir = dir;
+        sim->scroll_last_tick = sim->tick;
+
+        if (sim->tick >= sim->scroll_cooldown_until &&
+            (sim->scroll_reversals >= 2u || sim->scroll_energy >= SNOW_SCROLL_SHAKE_ENERGY)) {
+            snow_sim_shake(sim);
+            sim->scroll_cooldown_until = sim->tick + SNOW_SCROLL_COOLDOWN_TICKS;
+            sim->scroll_energy = 0;
+            sim->scroll_reversals = 0;
+        }
+    }
 }
 
 void snow_sim_shake(snow_sim *sim) {
@@ -530,10 +687,45 @@ void snow_sim_step(snow_sim *sim) {
     if (!sim || !sim->cfg.enabled) return;
 
     sim->tick++;
+    if (sim->scroll_energy > 0) {
+        sim->scroll_energy -= 3;
+        if (sim->scroll_energy < 0) sim->scroll_energy = 0;
+    }
+    if (sim->scroll_reversals > 0 && (sim->tick - sim->scroll_last_tick) > SNOW_SCROLL_REVERSAL_TICKS) {
+        sim->scroll_reversals = 0;
+        sim->scroll_last_dir = 0;
+    }
     sim->wind_fp = compute_wind_fp(sim->cfg.wind, sim->tick);
+
+    int32_t eff_wind = (int32_t)sim->wind_fp + (int32_t)sim->imu_wind_fp;
+    int32_t pitch_fp = (sim->imu_pitch_fp >= 128 && sim->imu_pitch_fp <= 448)
+        ? (int32_t)sim->imu_pitch_fp : SNOW_FP_ONE;
 
     int target = ambient_target(sim->cfg.density);
     int can_accum = sim->cfg.accumulation != SNOW_ACCUM_OFF && sim->shelf_count > 0;
+
+    /* Compact active-shelf index table with Y bounds so flakes skip empty slots
+     * and out-of-band heights in O(1) instead of scanning all 64 shelf slots. */
+    int active_idx[SNOW_MAX_SHELVES];
+    int active_min_y[SNOW_MAX_SHELVES];
+    int n_active = 0;
+    int global_min_y = SNOW_GRID_H;
+    int global_max_y = -1;
+    if (can_accum) {
+        for (int s_idx = 0; s_idx < SNOW_MAX_SHELVES; s_idx++) {
+            const snow_shelf *s = &sim->shelves[s_idx];
+            if (!s->active) continue;
+            int min_y = (int)s->y - (int)(s->max_h_q >> SNOW_H_SHIFT) - 2;
+            if (min_y < 0) min_y = 0;
+            active_idx[n_active] = s_idx;
+            active_min_y[n_active] = min_y;
+            n_active++;
+            if (min_y < global_min_y) global_min_y = min_y;
+            if ((int)s->y + 1 > global_max_y) global_max_y = (int)s->y + 1;
+        }
+    }
+
+    const int32_t max_x = SNOW_GRID_W * SNOW_FP_ONE;
 
     for (int i = 0; i < SNOW_MAX_FLAKES; i++) {
         snow_flake *f = &sim->flakes[i];
@@ -549,32 +741,35 @@ void snow_sim_step(snow_sim *sim) {
         int32_t sway = sin256(f->phase);
 
         if (f->kind == SNOW_FLAKE_AMBIENT) {
-            /* Parallax wind + sinusoidal flutter scaled by depth layer. */
+            /* Parallax wind (+ head-tracking sway) + sinusoidal flutter scaled by depth layer. */
             int32_t layer_mul = (int32_t)f->layer + 2; /* 2, 3, 4 */
-            int32_t dx = ((int32_t)sim->wind_fp * layer_mul) / 3 + (sway * (int32_t)(f->layer + 1)) / 5;
+            int32_t dx = (eff_wind * layer_mul) / 3 + (sway * (int32_t)(f->layer + 1)) / 5;
+            int32_t dy = (pitch_fp == SNOW_FP_ONE)
+                ? (int32_t)f->vy
+                : (((int32_t)f->vy * pitch_fp) >> SNOW_FP_SHIFT);
+            if (dy < 64) dy = 64;
             f->vx = (int16_t)dx;
             f->x += dx;
-            f->y += f->vy;
+            f->y += dy;
 
             /* Wrap horizontally smoothly so wind never leaves an empty edge. */
-            int32_t max_x = SNOW_GRID_W << SNOW_FP_SHIFT;
-            if (f->x < 0) f->x += max_x;
-            else if (f->x >= max_x) f->x -= max_x;
+            while (f->x < 0) f->x += max_x;
+            while (f->x >= max_x) f->x -= max_x;
         } else {
-            /* SNOW_FLAKE_SHED: tumbling clump under gravity + air drag (18 fps tuned). */
-            int32_t vy = (int32_t)f->vy + 78; /* ~0.30 cells/tick^2 gravity */
-            if (vy > 7 * SNOW_FP_ONE) vy = 7 * SNOW_FP_ONE;
+            /* SNOW_FLAKE_SHED: tumbling clump under gravity + air drag (30 fps tuned). */
+            int32_t vy = (int32_t)f->vy + 52; /* ~0.20 cells/tick^2 gravity */
+            if (vy > 6 * SNOW_FP_ONE) vy = 6 * SNOW_FP_ONE;
             f->vy = (int16_t)vy;
 
-            /* Gentle drag pulling vx toward wind + slight flutter. */
+            /* Gentle drag pulling vx toward wind (+ head sway) + slight flutter. */
             int32_t vx = (int32_t)f->vx;
-            int32_t target_vx = (int32_t)sim->wind_fp + sway / 4;
-            vx += (target_vx - vx) / 16;
+            int32_t target_vx = eff_wind + sway / 4;
+            vx += (target_vx - vx) / 8;
             f->vx = (int16_t)vx;
             f->x += vx;
             f->y += vy;
 
-            if (f->x < 0 || f->x >= (SNOW_GRID_W << SNOW_FP_SHIFT)) {
+            if (f->x < 0 || f->x >= max_x) {
                 f->kind = SNOW_FLAKE_INACTIVE;
                 continue;
             }
@@ -593,12 +788,15 @@ void snow_sim_step(snow_sim *sim) {
             continue;
         }
 
-        /* Check landing on shelves when moving downward inside screen bounds. */
-        if (can_accum && new_gy > old_gy && new_gy >= 0 && new_gx >= 0 && new_gx < SNOW_GRID_W) {
+        /* Check landing on shelves when moving downward inside active shelf Y band. */
+        if (n_active > 0 && new_gy > old_gy &&
+            new_gy >= global_min_y && old_gy <= global_max_y &&
+            new_gx >= 0 && new_gx < SNOW_GRID_W) {
             int landed = 0;
-            for (int s_idx = 0; s_idx < SNOW_MAX_SHELVES; s_idx++) {
-                snow_shelf *s = &sim->shelves[s_idx];
-                if (!s->active) continue;
+            for (int a = 0; a < n_active; a++) {
+                if (new_gy < active_min_y[a]) continue;
+                snow_shelf *s = &sim->shelves[active_idx[a]];
+                if (old_gy > (int)s->y + 1) continue;
                 if (new_gx < s->x0 || new_gx >= s->x1) continue;
 
                 /* Shed clumps only re-land on strictly lower shelves. */
@@ -644,10 +842,8 @@ void snow_sim_step(snow_sim *sim) {
     }
 
     /* Smooth drifts via angle-of-repose relaxation. */
-    if (can_accum) {
-        for (int s_idx = 0; s_idx < SNOW_MAX_SHELVES; s_idx++) {
-            relax_shelf(sim, &sim->shelves[s_idx]);
-        }
+    for (int a = 0; a < n_active; a++) {
+        relax_shelf(sim, &sim->shelves[active_idx[a]]);
     }
 }
 

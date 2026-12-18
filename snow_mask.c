@@ -15,12 +15,13 @@
 #define LUMA_TEXT_MIN     108u
 #define LUMA_STEP_MIN     38
 
-#define MIN_WIN_RUN       14   /* >= 28 px wide (ignores tiny rounded-corner steps) */
-#define MIN_TEXT_RUN      10   /* >= 20 px wide */
+#define MIN_WIN_RUN       16   /* >= 32 px wide (ignores tiny rounded-corner steps) */
+#define MIN_TEXT_RUN      16   /* >= 32 px wide (ignores tiny badges like OK/live) */
 #define TEXT_GAP_BRIDGE   12   /* bridge up to 24 px between glyphs/words on a line */
 #define WIN_GAP_BRIDGE    4    /* bridge rounded-corner AA gaps */
 #define VERT_SUPPRESS_WIN 8    /* grid rows (16 px) */
-#define VERT_SUPPRESS_TXT 9    /* grid rows (18 px) to suppress mid-glyph strokes */
+#define VERT_SUPPRESS_TXT 14   /* grid rows (28 px) to keep one crisp shelf per text row */
+#define MAX_TEXT_PER_SCAN 20   /* cap text shelves per scan so UI popups stay fast & clean */
 
 static inline uint8_t px_alpha(uint32_t p) {
     return (uint8_t)(p >> 24);
@@ -32,15 +33,12 @@ static inline uint8_t px_luma(uint32_t p, int premultiplied) {
     uint32_t r = (p >> 16) & 255u;
     uint32_t g = (p >> 8) & 255u;
     uint32_t b = p & 255u;
+    uint32_t l_pre = 77u * r + 150u * g + 29u * b;
     if (premultiplied && a < 255u) {
-        r = (r * 255u) / a;
-        g = (g * 255u) / a;
-        b = (b * 255u) / a;
-        if (r > 255u) r = 255u;
-        if (g > 255u) g = 255u;
-        if (b > 255u) b = 255u;
+        uint32_t l = (l_pre * 255u) / (a << 8);
+        return (uint8_t)(l > 255u ? 255u : l);
     }
-    return (uint8_t)((77u * r + 150u * g + 29u * b) >> 8);
+    return (uint8_t)(l_pre >> 8);
 }
 
 static int overlaps_recent(const snow_shelf_rect *out, int n, int x0, int x1, int y, int max_dy) {
@@ -122,30 +120,28 @@ int snow_mask_scan_bgra(const uint32_t *bgra, int img_w, int img_h, int stride,
     memset(prev_l, 0, sizeof prev_l);
 
     int nout = 0;
+    int ntext = 0;
 
     for (int gy = gy_lo; gy < gy_hi && nout < max_out; gy++) {
-        int sy0 = gy * SNOW_GRID_SCALE - offset_y;
-        int sy1 = sy0 + 1;
-        if (sy0 < 0) sy0 = 0;
-        if (sy1 >= img_h) sy1 = img_h - 1;
-        const uint32_t *r0 = bgra + (size_t)sy0 * (size_t)stride;
-        const uint32_t *r1 = bgra + (size_t)sy1 * (size_t)stride;
+        int sy = gy * SNOW_GRID_SCALE - offset_y;
+        if (sy < 0) sy = 0;
+        if (sy >= img_h) sy = img_h - 1;
+        const uint32_t *row = bgra + (size_t)sy * (size_t)stride;
 
         int any_win = 0;
         int any_txt = 0;
+        uint32_t cache_px = 0u;
+        uint8_t cache_luma = 0u;
 
+        /* Single-stream 1-pixel-per-grid-cell scan (4x fewer memory loads on shared
+         * mmap popup buffers; all UI card borders & font strokes are >= 2 px). */
         for (int gx = gx_lo; gx < gx_hi; gx++) {
-            int sx0 = gx * SNOW_GRID_SCALE - offset_x;
-            int sx1 = sx0 + 1;
-            if (sx0 < 0) sx0 = 0;
-            if (sx1 >= img_w) sx1 = img_w - 1;
+            int sx = gx * SNOW_GRID_SCALE - offset_x;
+            if (sx < 0) sx = 0;
+            if (sx >= img_w) sx = img_w - 1;
 
-            /* Fast path: skip transparent pixels completely. */
-            uint32_t p00 = r0[sx0];
-            uint32_t p01 = r0[sx1];
-            uint32_t p10 = r1[sx0];
-            uint32_t p11 = r1[sx1];
-            if ((p00 | p01 | p10 | p11) == 0u) {
+            uint32_t p = row[sx];
+            if (p == 0u) {
                 curr_a[gx] = 0u;
                 curr_l[gx] = 0u;
                 win_edge[gx] = 0u;
@@ -153,26 +149,23 @@ int snow_mask_scan_bgra(const uint32_t *bgra, int img_w, int img_h, int stride,
                 continue;
             }
 
-            /* Max alpha and max luminance over the 2x2 block preserves thin text strokes. */
-            uint8_t a = px_alpha(p00);
-            uint8_t a1 = px_alpha(p01); if (a1 > a) a = a1;
-            uint8_t a2 = px_alpha(p10); if (a2 > a) a = a2;
-            uint8_t a3 = px_alpha(p11); if (a3 > a) a = a3;
+            uint8_t a = px_alpha(p);
             curr_a[gx] = a;
-
             uint8_t is_win = (a >= ALPHA_SOLID_MIN && prev_a[gx] < ALPHA_EMPTY_MAX) ? 1u : 0u;
             uint8_t is_txt = 0u;
             if (a >= ALPHA_PANEL_MIN) {
-                uint8_t l = px_luma(p00, premultiplied);
-                uint8_t l1 = px_luma(p01, premultiplied); if (l1 > l) l = l1;
-                uint8_t l2 = px_luma(p10, premultiplied); if (l2 > l) l = l2;
-                uint8_t l3 = px_luma(p11, premultiplied); if (l3 > l) l = l3;
+                uint8_t l;
+                if (p == cache_px) {
+                    l = cache_luma;
+                } else {
+                    l = px_luma(p, premultiplied);
+                    cache_px = p;
+                    cache_luma = l;
+                }
                 curr_l[gx] = l;
-                if (!is_win && prev_a[gx] >= ALPHA_PANEL_MIN) {
+                if (!is_win && ntext < MAX_TEXT_PER_SCAN && prev_a[gx] >= ALPHA_PANEL_MIN) {
                     int dl = (int)l - (int)prev_l[gx];
-                    if (l >= LUMA_TEXT_MIN && dl >= LUMA_STEP_MIN) {
-                        is_txt = 1u;
-                    }
+                    if (l >= LUMA_TEXT_MIN && dl >= LUMA_STEP_MIN) is_txt = 1u;
                 }
             } else {
                 curr_l[gx] = 0u;
@@ -188,9 +181,13 @@ int snow_mask_scan_bgra(const uint32_t *bgra, int img_w, int img_h, int stride,
             emit_runs(win_edge, gx_lo, gx_hi, gy, WIN_GAP_BRIDGE, MIN_WIN_RUN,
                       SNOW_SHELF_WINDOW, VERT_SUPPRESS_WIN, out, &nout, max_out);
         }
-        if (any_txt && nout < max_out) {
+        if (any_txt && nout < max_out && ntext < MAX_TEXT_PER_SCAN) {
+            int before = nout;
+            int lim = nout + (MAX_TEXT_PER_SCAN - ntext);
+            if (lim > max_out) lim = max_out;
             emit_runs(txt_edge, gx_lo, gx_hi, gy, TEXT_GAP_BRIDGE, MIN_TEXT_RUN,
-                      SNOW_SHELF_TEXT, VERT_SUPPRESS_TXT, out, &nout, max_out);
+                      SNOW_SHELF_TEXT, VERT_SUPPRESS_TXT, out, &nout, lim);
+            ntext += (nout - before);
         }
 
         memcpy(prev_a + gx_lo, curr_a + gx_lo, (size_t)(gx_hi - gx_lo));
