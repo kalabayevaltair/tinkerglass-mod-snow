@@ -8,11 +8,11 @@ Particles drift across the goggles UI at a rock-solid **30 fps** with multi-laye
 
 | Xmas Theme (40 s Static, Zero-Flicker Drifts + Sprites) | Rain Theme (Wind-Slanted Drops + Ledge Splashes) |
 |---|---|
-| ![Xmas Theme 40s Static](docs/goggles_v120_xmas.png) | ![Rain Theme](docs/goggles_v120_rain.png) |
+| ![Xmas Theme 40s Static](docs/screenshots/xmas.png) | ![Rain Theme](docs/screenshots/rain.png) |
 
 | Confetti Theme (Tumbling Burst + Multi-Color Restore) | Stock DJI Settings Menu (Drifts + Focus Tracking) |
 |---|---|
-| ![Confetti Theme](docs/goggles_v120_confetti.png) | ![Stock DJI Settings Menu](docs/goggles_v110_dji_menu.png) |
+| ![Confetti Theme](docs/screenshots/confetti.png) | ![Stock DJI Settings Menu](docs/screenshots/settings1.png) |
 
 ## Features
 
